@@ -11,6 +11,7 @@ import {
   toB64,
 } from "@/lib/crypto";
 import { getFreshAccessToken } from "@/lib/offline-supabase";
+import { clearAllEncryptedVoiceDrafts } from "@/lib/voice-notes";
 
 export type RecoveryEnvelope = {
   salt: string;
@@ -255,12 +256,77 @@ async function reencryptStorageJsonFile(
     .upload(path, blob, { contentType: "application/octet-stream", upsert: true });
 }
 
+async function reencryptVoiceAttachmentsInJson(
+  plainJson: string,
+  oldKey: CryptoKey,
+  newKey: CryptoKey,
+  token: string | null,
+): Promise<string> {
+  if (!token) return plainJson;
+  try {
+    const parsed = JSON.parse(plainJson) as Record<string, unknown>;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      !Array.isArray(parsed.vn) ||
+      parsed.vn.length === 0
+    ) {
+      return plainJson;
+    }
+    let changed = false;
+    const nextVn = await Promise.all(
+      parsed.vn.map(async (item) => {
+        if (!item || typeof item !== "object") return item;
+        const rec = item as Record<string, unknown>;
+        const path = typeof rec.path === "string" ? rec.path : "";
+        const iv = typeof rec.iv === "string" ? rec.iv : "";
+        if (!path || !iv) return item;
+        try {
+          const dlRes = await fetch(
+            `/api/storage-proxy?action=download&bucket=media&path=${encodeURIComponent(path)}&_t=${Date.now()}`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+              cache: "no-store",
+            },
+          );
+          if (!dlRes.ok) return item;
+          const encBuf = await dlRes.arrayBuffer();
+          const plainBuf = await decryptBytes(oldKey, encBuf, iv);
+          const { blob: newEncBlob, iv: newIv } = await encryptRawBytes(newKey, plainBuf);
+          const upRes = await fetch(
+            `/api/storage-proxy?action=upload&bucket=media&path=${encodeURIComponent(path)}&upsert=true`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/octet-stream",
+              },
+              body: newEncBlob,
+            },
+          );
+          if (!upRes.ok) return item;
+          changed = true;
+          return { ...rec, iv: newIv };
+        } catch {
+          return item;
+        }
+      }),
+    );
+    if (!changed) return plainJson;
+    return JSON.stringify({ ...parsed, vn: nextVn });
+  } catch {
+    return plainJson;
+  }
+}
+
 export async function reencryptUserVaultData(
   userId: string,
   oldKey: CryptoKey,
   newKey: CryptoKey,
   onProgress?: (label: string) => void,
 ): Promise<void> {
+  const token = await getFreshAccessToken();
+
   // 1. Diary entries (private encrypted rows)
   onProgress?.("Re-encrypting diary entries...");
   const { data: diaryRows } = await supabase
@@ -276,7 +342,8 @@ export async function reencryptUserVaultData(
     if (row.is_public || !row.iv || !row.content) continue;
     try {
       const plain = await decryptText(oldKey, row.content, row.iv);
-      const { ct, iv } = await encryptText(newKey, plain);
+      const updatedPlain = await reencryptVoiceAttachmentsInJson(plain, oldKey, newKey, token);
+      const { ct, iv } = await encryptText(newKey, updatedPlain);
       await supabase
         .from("diary_entries")
         .update({ content: ct, iv })
@@ -313,7 +380,8 @@ export async function reencryptUserVaultData(
     if (!row.iv || !row.content) continue;
     try {
       const plain = await decryptText(oldKey, row.content, row.iv);
-      const { ct, iv } = await encryptText(newKey, plain);
+      const updatedPlain = await reencryptVoiceAttachmentsInJson(plain, oldKey, newKey, token);
+      const { ct, iv } = await encryptText(newKey, updatedPlain);
       await supabase
         .from("notes")
         .update({ content: ct, iv })
@@ -374,7 +442,6 @@ export async function reencryptUserVaultData(
     .from("gallery_images")
     .select("id,storage_path,caption,iv,caption_iv")
     .eq("user_id", userId);
-  const token = await getFreshAccessToken();
   for (const g of (galleryRows ?? []) as {
     id: string;
     storage_path: string;
@@ -491,6 +558,8 @@ export async function wipeAndResetUserVault(userId: string): Promise<void> {
     supabase.from("chat_sessions").delete().eq("user_id", userId),
     supabase.from("vault_keys").delete().eq("user_id", userId),
   ]);
+
+  void clearAllEncryptedVoiceDrafts();
 
   if (typeof window !== "undefined") {
     try {

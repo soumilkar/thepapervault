@@ -907,6 +907,32 @@ export function clearAllOfflineUserData() {
         }
       })
       .catch(() => {});
+
+    // Clear encrypted incomplete voice recording drafts so no prior account audio remains cached
+    try {
+      if (typeof indexedDB !== "undefined") {
+        const voiceReq = indexedDB.open("papervault_voice_drafts_v1", 1);
+        voiceReq.onupgradeneeded = () => {
+          const vdb = voiceReq.result;
+          if (!vdb.objectStoreNames.contains("voice_drafts")) {
+            vdb.createObjectStore("voice_drafts", { keyPath: "id" });
+          }
+        };
+        voiceReq.onsuccess = () => {
+          try {
+            const vdb = voiceReq.result;
+            if (vdb.objectStoreNames.contains("voice_drafts")) {
+              const vtx = vdb.transaction("voice_drafts", "readwrite");
+              vtx.objectStore("voice_drafts").clear();
+            }
+          } catch {
+            // ignore
+          }
+        };
+      }
+    } catch {
+      // ignore
+    }
   }
 }
 

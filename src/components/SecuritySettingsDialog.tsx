@@ -22,6 +22,7 @@ import {
 } from "@/integrations/supabase/client";
 import { getFreshAccessToken } from "@/lib/offline-supabase";
 import { useVault } from "@/lib/vault";
+import { formatAuthErrorMessage } from "@/lib/vault-lockout";
 import {
   buildSecurityQuestionsRecord,
   deleteSecurityQuestionsFromServer,
@@ -385,7 +386,7 @@ export function SecuritySettingsDialog({
       setConfirmEmailSent(true);
       toast.success(`Confirmation email sent to ${userEmail}`);
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Could not send confirmation email");
+      toast.error(formatAuthErrorMessage(err, "Could not send confirmation email"));
     } finally {
       setSendingConfirmEmail(false);
     }
@@ -435,7 +436,7 @@ export function SecuritySettingsDialog({
       setConfirmAccountPassword("");
       toast.success("Account login password updated!");
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Could not update password");
+      toast.error(formatAuthErrorMessage(err, "Could not update password"));
     } finally {
       setAccountBusy(false);
     }
@@ -455,7 +456,7 @@ export function SecuritySettingsDialog({
       if (error) throw error;
       toast.success(`Password reset link sent to ${userEmail}`);
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Failed to send reset email");
+      toast.error(formatAuthErrorMessage(err, "Failed to send reset email"));
     } finally {
       setSendingResetEmail(false);
     }

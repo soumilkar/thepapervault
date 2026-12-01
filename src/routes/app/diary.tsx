@@ -44,6 +44,17 @@ import { AppSelect } from "@/components/AppSelect";
 import { useBrowserDraft } from "@/lib/browser-drafts";
 import { type DiaryMetricRow } from "@/lib/diary-metrics";
 import { transcribeHandwritingFile } from "@/lib/handwriting-ocr";
+import { VoiceNoteList } from "@/components/VoiceNotePlayer";
+import {
+  useVoiceNoteRecorder,
+  VoiceMicButton,
+  VoiceRecorderBar,
+} from "@/components/VoiceNoteRecorder";
+import {
+  deleteUploadedVoiceNotes,
+  normalizeVoiceNotes,
+  type VoiceNoteAttachment,
+} from "@/lib/voice-notes";
 
 const NONE = "__none__";
 
@@ -61,6 +72,7 @@ type DiaryEncryptedPayload = {
   m?: string;
   wc?: number;
   mu?: SelectedTrack | null;
+  vn?: VoiceNoteAttachment[];
 };
 
 type DiaryRowRaw = {
@@ -92,6 +104,7 @@ type Entry = {
   is_public: boolean;
   folder_id: string | null;
   music: SelectedTrack | null;
+  voice_notes: VoiceNoteAttachment[];
   created_at: string;
 };
 
@@ -116,6 +129,7 @@ function DiaryPage() {
     isPublic: boolean;
     folderId: string | null;
     music: SelectedTrack | null;
+    voiceNotes?: VoiceNoteAttachment[];
   };
   const [draft, setDraft, clearDraft] = useBrowserDraft<DiaryDraft>(
     `papervault:diary-draft:${user.id}`,
@@ -126,9 +140,11 @@ function DiaryPage() {
       isPublic: false,
       folderId: null,
       music: null,
+      voiceNotes: [],
     },
   );
   const { title, content, mood, isPublic, folderId, music } = draft;
+  const draftVoiceNotes = useMemo(() => normalizeVoiceNotes(draft.voiceNotes), [draft.voiceNotes]);
   const setTitle = (value: string) => setDraft((current) => ({ ...current, title: value }));
   const setContent = (value: string) => setDraft((current) => ({ ...current, content: value }));
   const setMood = (value: string) => setDraft((current) => ({ ...current, mood: value }));
@@ -137,6 +153,15 @@ function DiaryPage() {
     setDraft((current) => ({ ...current, folderId: value }));
   const setMusic = (value: SelectedTrack | null) =>
     setDraft((current) => ({ ...current, music: value }));
+  const setDraftVoiceNotes = useCallback(
+    (updater: (prev: VoiceNoteAttachment[]) => VoiceNoteAttachment[]) => {
+      setDraft((current) => ({
+        ...current,
+        voiceNotes: updater(normalizeVoiceNotes(current.voiceNotes)),
+      }));
+    },
+    [setDraft],
+  );
   const [photo, setPhoto] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -218,6 +243,8 @@ function DiaryPage() {
               }
             : null;
 
+          let vn: VoiceNoteAttachment[] = [];
+
           if (row.iv && key) {
             try {
               const plain = await decryptText(key, row.content, row.iv);
@@ -226,6 +253,7 @@ function DiaryPage() {
               c = obj.c ?? "";
               m = obj.m ?? "";
               if (obj.mu) mu = obj.mu;
+              vn = normalizeVoiceNotes(obj.vn);
 
               // If any legacy plaintext metadata columns remain on a private entry, scrub them into the ciphertext
               const hasLeakedMeta =
@@ -242,6 +270,7 @@ function DiaryPage() {
                   m,
                   wc: countWords(c),
                   mu,
+                  ...(vn.length > 0 ? { vn } : {}),
                 };
                 const reEnc = await encryptText(key, JSON.stringify(upgradedPayload));
                 void supabase
@@ -294,6 +323,7 @@ function DiaryPage() {
             is_public: row.is_public,
             folder_id: row.folder_id,
             music: mu,
+            voice_notes: vn,
             created_at: row.created_at,
           };
         }),
@@ -342,6 +372,7 @@ function DiaryPage() {
       isPublic: boolean;
       folderId: string | null;
       music: SelectedTrack | null;
+      voiceNotes: VoiceNoteAttachment[];
       photo: File | null;
       optimisticImagePath: string | null;
     }): Promise<Entry> => {
@@ -378,6 +409,7 @@ function DiaryPage() {
           is_public: true,
           folder_id: vars.folderId,
           music: vars.music,
+          voice_notes: [],
           created_at: vars.createdAt,
         };
       }
@@ -417,6 +449,7 @@ function DiaryPage() {
         m: vars.mood,
         wc: countWords(vars.content),
         mu: vars.music,
+        ...(vars.voiceNotes.length > 0 ? { vn: vars.voiceNotes } : {}),
       };
       const { ct, iv } = await encryptText(key, JSON.stringify(payload));
       const { error } = await supabase.from("diary_entries").insert({
@@ -446,6 +479,7 @@ function DiaryPage() {
         is_public: false,
         folder_id: vars.folderId,
         music: vars.music,
+        voice_notes: vars.voiceNotes,
         created_at: vars.createdAt,
       };
     },
@@ -478,6 +512,7 @@ function DiaryPage() {
         is_public: vars.isPublic,
         folder_id: vars.folderId,
         music: vars.music,
+        voice_notes: vars.isPublic ? [] : vars.voiceNotes,
         created_at: vars.createdAt,
       };
 
@@ -528,6 +563,8 @@ function DiaryPage() {
       mood: string;
       folder_id: string | null;
       music: SelectedTrack | null;
+      voice_notes: VoiceNoteAttachment[];
+      removedVoiceNotes?: VoiceNoteAttachment[];
       wasPrivate: boolean;
     }): Promise<{
       id: string;
@@ -536,6 +573,7 @@ function DiaryPage() {
       mood: string;
       folder_id: string | null;
       music: SelectedTrack | null;
+      voice_notes: VoiceNoteAttachment[];
     }> => {
       const musicPatch = {
         music_track_id: vars.music?.music_track_id ?? null,
@@ -552,6 +590,7 @@ function DiaryPage() {
           m: vars.mood,
           wc: countWords(vars.content),
           mu: vars.music,
+          ...(vars.voice_notes.length > 0 ? { vn: vars.voice_notes } : {}),
         };
         const { ct, iv } = await encryptText(key, JSON.stringify(payload));
         const { error } = await supabase
@@ -568,6 +607,9 @@ function DiaryPage() {
           .eq("id", vars.id)
           .eq("user_id", user.id);
         if (error) throw error;
+        if (vars.removedVoiceNotes && vars.removedVoiceNotes.length > 0) {
+          void deleteUploadedVoiceNotes(vars.removedVoiceNotes);
+        }
       } else {
         const { error } = await supabase
           .from("diary_entries")
@@ -590,6 +632,7 @@ function DiaryPage() {
         mood: vars.mood,
         folder_id: vars.folder_id,
         music: vars.music,
+        voice_notes: vars.wasPrivate ? vars.voice_notes : [],
       };
     },
     onMutate: async (vars) => {
@@ -605,6 +648,7 @@ function DiaryPage() {
                 mood: vars.mood,
                 folder_id: vars.folder_id,
                 music: vars.music,
+                voice_notes: vars.wasPrivate ? vars.voice_notes : e.voice_notes,
               }
             : e,
         ),
@@ -625,6 +669,12 @@ function DiaryPage() {
 
   const remove = useMutation({
     mutationFn: async (id: string) => {
+      const existing = (qc.getQueryData<Entry[]>(["diary", user.id]) ?? []).find(
+        (e) => e.id === id,
+      );
+      if (existing && existing.voice_notes.length > 0) {
+        void deleteUploadedVoiceNotes(existing.voice_notes);
+      }
       const { error } = await supabase
         .from("diary_entries")
         .delete()
@@ -741,11 +791,36 @@ function DiaryPage() {
         mood: string;
         folder_id: string | null;
         music: SelectedTrack | null;
+        voice_notes: VoiceNoteAttachment[];
+        removedVoiceNotes?: VoiceNoteAttachment[];
       },
     ) => {
       update.mutate({ id, ...v, wasPrivate });
     },
     [update],
+  );
+
+  const voiceRecorder = useVoiceNoteRecorder({
+    userId: user.id,
+    draftScope: "diary:new",
+    vaultKey: key,
+    enabled: !!key && !isPublic,
+    onUploaded: (attachment) => {
+      setDraftVoiceNotes((prev) =>
+        prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
+      );
+    },
+  });
+
+  const handleRemoveDraftVoiceNote = useCallback(
+    (voiceId: string) => {
+      const target = draftVoiceNotes.find((v) => v.id === voiceId);
+      if (target) {
+        void deleteUploadedVoiceNotes([target]);
+      }
+      setDraftVoiceNotes((prev) => prev.filter((v) => v.id !== voiceId));
+    },
+    [draftVoiceNotes, setDraftVoiceNotes],
   );
 
   const ocrInputRef = useRef<HTMLInputElement | null>(null);
@@ -831,9 +906,18 @@ function DiaryPage() {
       </div>
 
       <form
-        onSubmit={(e) => {
+        onSubmit={async (e) => {
           e.preventDefault();
-          if (content.trim()) {
+          let pendingAttachment: VoiceNoteAttachment | null = null;
+          if (!isPublic && voiceRecorder.hasDraft) {
+            pendingAttachment = await voiceRecorder.finishAndSave();
+          }
+          const nextVoiceNotes = isPublic
+            ? []
+            : pendingAttachment
+              ? [...draftVoiceNotes.filter((v) => v.id !== pendingAttachment.id), pendingAttachment]
+              : draftVoiceNotes;
+          if (content.trim() || (!isPublic && nextVoiceNotes.length > 0)) {
             const browserNow = getBrowserNow();
             create.mutate({
               id: crypto.randomUUID(),
@@ -845,6 +929,7 @@ function DiaryPage() {
               isPublic,
               folderId,
               music,
+              voiceNotes: nextVoiceNotes,
               photo,
               optimisticImagePath:
                 photo && !isPublic ? `${user.id}/${crypto.randomUUID()}.bin` : null,
@@ -887,28 +972,33 @@ function DiaryPage() {
           onPhotoClick={!isPublic ? () => photoInputRef.current?.click() : undefined}
           photoLabel={photo ? "Change photo" : "Photo"}
           toolbarRightSlot={
-            <button
-              type="button"
-              disabled={!!ocrProgress}
-              onClick={() => ocrInputRef.current?.click()}
-              title="Convert handwritten images to text (supports multiple images)"
-              className="inline-flex items-center gap-1.5 text-sm text-foreground/80 transition hover:text-primary disabled:opacity-50"
-            >
-              {ocrProgress ? (
-                <>
-                  <Loader2 className="size-4 animate-spin text-sepia" />
-                  <span>
-                    Scanning {ocrProgress.current}/{ocrProgress.total}...
-                  </span>
-                </>
-              ) : (
-                <>
-                  <ScanText className="size-4 text-sepia" />
-                  <span>Handwriting</span>
-                </>
-              )}
-            </button>
+            <>
+              {!isPublic && <VoiceMicButton recorder={voiceRecorder} disabled={!key} />}
+              <button
+                type="button"
+                disabled={!!ocrProgress}
+                onClick={() => ocrInputRef.current?.click()}
+                title="Convert handwritten images to text (supports multiple images)"
+                aria-label="Handwriting"
+                className="inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm text-foreground/80 transition hover:bg-secondary hover:text-primary disabled:opacity-50 lg:px-2 lg:py-1"
+              >
+                {ocrProgress ? (
+                  <>
+                    <Loader2 className="size-4 animate-spin text-sepia" />
+                    <span className="hidden lg:inline">
+                      Scanning {ocrProgress.current}/{ocrProgress.total}...
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <ScanText className="size-4 text-sepia" />
+                    <span className="hidden lg:inline">Handwriting</span>
+                  </>
+                )}
+              </button>
+            </>
           }
+          subToolbarSlot={!isPublic ? <VoiceRecorderBar recorder={voiceRecorder} /> : undefined}
           bodyClassName="space-y-4 p-6"
           headerSlot={
             <div className="space-y-2">
@@ -928,6 +1018,14 @@ function DiaryPage() {
           }
           footerSlot={
             <div className="space-y-4 pt-2">
+              {!isPublic && (
+                <VoiceNoteList
+                  voiceNotes={draftVoiceNotes}
+                  cryptoKey={key}
+                  onRemove={handleRemoveDraftVoiceNote}
+                />
+              )}
+
               {photoPreview && !isPublic && (
                 <div className="relative inline-block">
                   <img
@@ -985,7 +1083,11 @@ function DiaryPage() {
                 </div>
                 <button
                   type="submit"
-                  disabled={!content.trim()}
+                  disabled={
+                    voiceRecorder.status === "saving" ||
+                    (!content.trim() &&
+                      (isPublic || (draftVoiceNotes.length === 0 && !voiceRecorder.hasDraft)))
+                  }
                   className="rounded-md bg-primary px-5 py-2 text-sm text-primary-foreground disabled:opacity-50"
                 >
                   Save entry
@@ -1089,6 +1191,7 @@ function DiaryPage() {
         {filteredSorted.map((e) => (
           <DiaryCard
             key={e.id}
+            userId={user.id}
             entry={e}
             folderOpts={fOpts}
             cryptoKey={key}
@@ -1173,12 +1276,14 @@ function DiaryImage({
 }
 
 const DiaryCard = memo(function DiaryCard({
+  userId,
   entry: e,
   folderOpts,
   cryptoKey,
   onDelete,
   onSave,
 }: {
+  userId: string;
   entry: Entry;
   folderOpts: { value: string; label: string }[];
   cryptoKey: CryptoKey | null;
@@ -1192,6 +1297,8 @@ const DiaryCard = memo(function DiaryCard({
       mood: string;
       folder_id: string | null;
       music: SelectedTrack | null;
+      voice_notes: VoiceNoteAttachment[];
+      removedVoiceNotes?: VoiceNoteAttachment[];
     },
   ) => void;
 }) {
@@ -1202,6 +1309,8 @@ const DiaryCard = memo(function DiaryCard({
   const [eMood, setEMood] = useState(e.mood);
   const [eFolder, setEFolder] = useState<string | null>(e.folder_id);
   const [eMusic, setEMusic] = useState<SelectedTrack | null>(e.music);
+  const [eVoiceNotes, setEVoiceNotes] = useState<VoiceNoteAttachment[]>(e.voice_notes);
+  const pendingRemovedVoiceNotesRef = useRef<VoiceNoteAttachment[]>([]);
   const [confirmDel, setConfirmDel] = useState(false);
   const cardOcrInputRef = useRef<HTMLInputElement | null>(null);
   const [cardOcrProgress, setCardOcrProgress] = useState<{ current: number; total: number } | null>(
@@ -1209,6 +1318,29 @@ const DiaryCard = memo(function DiaryCard({
   );
   const pv = useMemo(() => previewText(e.content, 220), [e.content]);
   const long = pv.truncated || !!e.image_path;
+
+  const cardVoiceRecorder = useVoiceNoteRecorder({
+    userId,
+    draftScope: `diary:${e.id}`,
+    vaultKey: cryptoKey,
+    enabled: editing && !e.is_public && !!cryptoKey,
+    onUploaded: (attachment) => {
+      setEVoiceNotes((prev) =>
+        prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
+      );
+    },
+  });
+
+  const handleCardRemoveVoiceNote = useCallback(
+    (voiceId: string) => {
+      const target = eVoiceNotes.find((v) => v.id === voiceId);
+      if (target) {
+        pendingRemovedVoiceNotesRef.current.push(target);
+      }
+      setEVoiceNotes((prev) => prev.filter((v) => v.id !== voiceId));
+    },
+    [eVoiceNotes],
+  );
 
   const handleCardHandwritingFiles = useCallback(
     async (files: FileList | null) => {
@@ -1277,27 +1409,36 @@ const DiaryCard = memo(function DiaryCard({
           placeholder="Pour it out..."
           minHeightClass="min-h-[180px]"
           toolbarRightSlot={
-            <button
-              type="button"
-              disabled={!!cardOcrProgress}
-              onClick={() => cardOcrInputRef.current?.click()}
-              title="Convert handwritten images to text (supports multiple images)"
-              className="inline-flex items-center gap-1.5 text-sm text-foreground/80 transition hover:text-primary disabled:opacity-50"
-            >
-              {cardOcrProgress ? (
-                <>
-                  <Loader2 className="size-4 animate-spin text-sepia" />
-                  <span>
-                    Scanning {cardOcrProgress.current}/{cardOcrProgress.total}...
-                  </span>
-                </>
-              ) : (
-                <>
-                  <ScanText className="size-4 text-sepia" />
-                  <span>Handwriting</span>
-                </>
+            <>
+              {!e.is_public && (
+                <VoiceMicButton recorder={cardVoiceRecorder} disabled={!cryptoKey} />
               )}
-            </button>
+              <button
+                type="button"
+                disabled={!!cardOcrProgress}
+                onClick={() => cardOcrInputRef.current?.click()}
+                title="Convert handwritten images to text (supports multiple images)"
+                aria-label="Handwriting"
+                className="inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm text-foreground/80 transition hover:bg-secondary hover:text-primary disabled:opacity-50 lg:px-2 lg:py-1"
+              >
+                {cardOcrProgress ? (
+                  <>
+                    <Loader2 className="size-4 animate-spin text-sepia" />
+                    <span className="hidden lg:inline">
+                      Scanning {cardOcrProgress.current}/{cardOcrProgress.total}...
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <ScanText className="size-4 text-sepia" />
+                    <span className="hidden lg:inline">Handwriting</span>
+                  </>
+                )}
+              </button>
+            </>
+          }
+          subToolbarSlot={
+            !e.is_public ? <VoiceRecorderBar recorder={cardVoiceRecorder} /> : undefined
           }
           bodyClassName="space-y-3 p-6"
           headerSlot={
@@ -1318,6 +1459,13 @@ const DiaryCard = memo(function DiaryCard({
           }
           footerSlot={
             <div className="space-y-3 pt-2">
+              {!e.is_public && (
+                <VoiceNoteList
+                  voiceNotes={eVoiceNotes}
+                  cryptoKey={cryptoKey}
+                  onRemove={handleCardRemoveVoiceNote}
+                />
+              )}
               <MusicSearch selected={eMusic} onChange={setEMusic} />
               <div className="flex flex-wrap items-center gap-3 text-sm">
                 <label className="flex items-center gap-2">
@@ -1339,24 +1487,44 @@ const DiaryCard = memo(function DiaryCard({
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => setEditing(false)}
+                    onClick={() => {
+                      pendingRemovedVoiceNotesRef.current = [];
+                      setEditing(false);
+                    }}
                     className="flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm"
                   >
                     <X className="size-4" /> Cancel
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
+                    disabled={cardVoiceRecorder.status === "saving"}
+                    onClick={async () => {
+                      let pendingAttachment: VoiceNoteAttachment | null = null;
+                      if (!e.is_public && cardVoiceRecorder.hasDraft) {
+                        pendingAttachment = await cardVoiceRecorder.finishAndSave();
+                      }
+                      const nextVoiceNotes = e.is_public
+                        ? []
+                        : pendingAttachment
+                          ? [
+                              ...eVoiceNotes.filter((v) => v.id !== pendingAttachment.id),
+                              pendingAttachment,
+                            ]
+                          : eVoiceNotes;
+                      const removed = pendingRemovedVoiceNotesRef.current;
+                      pendingRemovedVoiceNotesRef.current = [];
                       onSave(e.id, !e.is_public, {
                         title: eTitle,
                         content: eContent,
                         mood: eMood,
                         folder_id: eFolder,
                         music: eMusic,
+                        voice_notes: nextVoiceNotes,
+                        removedVoiceNotes: removed,
                       });
                       setEditing(false);
                     }}
-                    className="flex items-center gap-1 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground"
+                    className="flex items-center gap-1 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50"
                   >
                     <Check className="size-4" /> Save
                   </button>
@@ -1399,6 +1567,8 @@ const DiaryCard = memo(function DiaryCard({
               setEMood(e.mood);
               setEFolder(e.folder_id);
               setEMusic(e.music);
+              setEVoiceNotes(e.voice_notes);
+              pendingRemovedVoiceNotesRef.current = [];
               setEditing(true);
             }}
             className="text-muted-foreground hover:text-primary"
@@ -1416,9 +1586,18 @@ const DiaryCard = memo(function DiaryCard({
         </div>
       </header>
       {e.mood && <p className="mt-1 text-sm text-accent">Feeling: {e.mood}</p>}
-      <div className="mt-3 break-words">
-        <RichText>{open ? e.content : pv.text}</RichText>
-      </div>
+      {e.content && (
+        <div className="mt-3 break-words">
+          <RichText>{open ? e.content : pv.text}</RichText>
+        </div>
+      )}
+      {!e.is_public && e.voice_notes.length > 0 && (
+        <VoiceNoteList
+          voiceNotes={e.voice_notes}
+          cryptoKey={cryptoKey}
+          className="mt-3 space-y-2"
+        />
+      )}
       {open && e.image_path && (
         <DiaryImage path={e.image_path} encrypted={!e.is_public} cryptoKey={cryptoKey} />
       )}

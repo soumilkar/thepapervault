@@ -111,6 +111,32 @@ function getUserScopedClient(request: Request, bearerToken: string) {
 const MAX_VERIFIED_TOKENS = 500;
 const verifiedTokenCache = new Map<string, { user: User; expiresAt: number }>();
 
+const USER_COUNT_CACHE_TTL_MS = 30_000;
+let cachedUserCount: { count: number; fetchedAt: number } | null = null;
+
+function isUpstreamNetworkError(err: unknown): boolean {
+  if (!err) return false;
+  const e = err as { message?: string; status?: number; name?: string; cause?: { code?: string } };
+  const msg = String(e.message || "").toLowerCase();
+  const code = String(e.cause?.code || "").toLowerCase();
+  return (
+    e.status === 0 ||
+    msg.includes("fetch failed") ||
+    msg.includes("failed to fetch") ||
+    msg.includes("load failed") ||
+    msg.includes("enotfound") ||
+    msg.includes("econnrefused") ||
+    msg.includes("etimedout") ||
+    msg.includes("networkerror") ||
+    code === "enotfound" ||
+    code === "econnrefused" ||
+    code === "etimedout"
+  );
+}
+
+const SUPABASE_UNREACHABLE_MESSAGE =
+  "Unable to reach the authentication server. Your Supabase project may be paused or offline — please restore it in your Supabase dashboard.";
+
 function cacheVerifiedUser(token: string, user: User, expiresAt: number) {
   if (verifiedTokenCache.size >= MAX_VERIFIED_TOKENS) {
     const now = Date.now();
@@ -790,6 +816,105 @@ export const Route = createFileRoute("/api/storage-proxy")({
             );
           }
 
+          if (action === "user-count") {
+            const bearerToken = extractBearerToken(request);
+            const adminClient = getAdminClient(request, bearerToken);
+            const user = await authenticateUser(request, adminClient);
+            if (!user) {
+              return new Response(JSON.stringify({ error: "Unauthorized" }), {
+                status: 401,
+                headers: JSON_SECURITY_HEADERS,
+              });
+            }
+            if (!checkStorageRateLimit(`uc:${user.id}`)) {
+              return new Response(JSON.stringify({ error: "Too many requests" }), {
+                status: 429,
+                headers: JSON_SECURITY_HEADERS,
+              });
+            }
+
+            if (
+              cachedUserCount &&
+              Date.now() - cachedUserCount.fetchedAt < USER_COUNT_CACHE_TTL_MS
+            ) {
+              return new Response(JSON.stringify({ count: cachedUserCount.count }), {
+                status: 200,
+                headers: JSON_SECURITY_HEADERS,
+              });
+            }
+
+            let count: number | null = null;
+            const hasServiceRoleKey = Boolean(
+              readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
+              (typeof process !== "undefined" ? process.env.SUPABASE_SERVICE_ROLE_KEY : ""),
+            );
+
+            if (hasServiceRoleKey) {
+              try {
+                const { data, error } = await adminClient.auth.admin.listUsers({
+                  page: 1,
+                  perPage: 1,
+                });
+                if (!error && data) {
+                  const total = (data as { total?: number }).total;
+                  if (typeof total === "number" && Number.isFinite(total) && total >= 0) {
+                    count = total;
+                  } else {
+                    let sum = 0;
+                    let page = 1;
+                    while (page <= 50) {
+                      const pageRes = await adminClient.auth.admin.listUsers({
+                        page,
+                        perPage: 1000,
+                      });
+                      if (pageRes.error || !pageRes.data?.users) break;
+                      sum += pageRes.data.users.length;
+                      if (pageRes.data.users.length < 1000) break;
+                      page += 1;
+                    }
+                    count = sum;
+                  }
+                }
+              } catch {
+                // Fall back to exact profiles count below
+              }
+            }
+
+            if (count === null) {
+              try {
+                const { count: profileCount, error } = await adminClient
+                  .from("profiles")
+                  .select("id", { count: "exact", head: true });
+                if (!error && typeof profileCount === "number") {
+                  count = profileCount;
+                }
+              } catch {
+                // Fall back to user-scoped profiles count below
+              }
+            }
+
+            if (count === null && bearerToken) {
+              try {
+                const userClient = getUserScopedClient(request, bearerToken);
+                const { count: profileCount, error } = await userClient
+                  .from("profiles")
+                  .select("id", { count: "exact", head: true });
+                if (!error && typeof profileCount === "number") {
+                  count = profileCount;
+                }
+              } catch {
+                // ignore
+              }
+            }
+
+            const finalCount = Math.max(1, count ?? 1);
+            cachedUserCount = { count: finalCount, fetchedAt: Date.now() };
+            return new Response(JSON.stringify({ count: finalCount }), {
+              status: 200,
+              headers: JSON_SECURITY_HEADERS,
+            });
+          }
+
           if (action !== "download") {
             return new Response(JSON.stringify({ error: "Unsupported GET action" }), {
               status: 400,
@@ -1341,10 +1466,30 @@ export const Route = createFileRoute("/api/storage-proxy")({
             const authClient = createClient<Database>(sbUrl, sbKey, {
               auth: { persistSession: false, autoRefreshToken: false },
             });
-            const { data: authData, error: authErr } = await authClient.auth.signInWithPassword({
-              email: cleanEmail,
-              password,
-            });
+            let authData: Awaited<ReturnType<typeof authClient.auth.signInWithPassword>>["data"];
+            let authErr: Awaited<ReturnType<typeof authClient.auth.signInWithPassword>>["error"];
+            try {
+              const res = await authClient.auth.signInWithPassword({
+                email: cleanEmail,
+                password,
+              });
+              authData = res.data;
+              authErr = res.error;
+            } catch (err) {
+              if (isUpstreamNetworkError(err)) {
+                return new Response(JSON.stringify({ error: SUPABASE_UNREACHABLE_MESSAGE }), {
+                  status: 503,
+                  headers: JSON_SECURITY_HEADERS,
+                });
+              }
+              throw err;
+            }
+            if (authErr && isUpstreamNetworkError(authErr)) {
+              return new Response(JSON.stringify({ error: SUPABASE_UNREACHABLE_MESSAGE }), {
+                status: 503,
+                headers: JSON_SECURITY_HEADERS,
+              });
+            }
             if (authErr || !authData?.user || !authData?.session) {
               return new Response(
                 JSON.stringify({ error: authErr?.message || "Invalid login credentials" }),
@@ -1474,10 +1619,30 @@ export const Route = createFileRoute("/api/storage-proxy")({
             const authClient = createClient<Database>(sbUrl, sbKey, {
               auth: { persistSession: false, autoRefreshToken: false },
             });
-            const { data: authData, error: authErr } = await authClient.auth.signInWithPassword({
-              email: cleanEmail,
-              password,
-            });
+            let authData: Awaited<ReturnType<typeof authClient.auth.signInWithPassword>>["data"];
+            let authErr: Awaited<ReturnType<typeof authClient.auth.signInWithPassword>>["error"];
+            try {
+              const res = await authClient.auth.signInWithPassword({
+                email: cleanEmail,
+                password,
+              });
+              authData = res.data;
+              authErr = res.error;
+            } catch (err) {
+              if (isUpstreamNetworkError(err)) {
+                return new Response(JSON.stringify({ error: SUPABASE_UNREACHABLE_MESSAGE }), {
+                  status: 503,
+                  headers: JSON_SECURITY_HEADERS,
+                });
+              }
+              throw err;
+            }
+            if (authErr && isUpstreamNetworkError(authErr)) {
+              return new Response(JSON.stringify({ error: SUPABASE_UNREACHABLE_MESSAGE }), {
+                status: 503,
+                headers: JSON_SECURITY_HEADERS,
+              });
+            }
             if (authErr || !authData?.user || !authData?.session) {
               return new Response(
                 JSON.stringify({ error: authErr?.message || "Invalid login credentials" }),

@@ -318,6 +318,7 @@ export type RichEditorProps = {
   onPhotoClick?: () => void;
   photoLabel?: string;
   toolbarRightSlot?: ReactNode;
+  subToolbarSlot?: ReactNode;
   toolbarClassName?: string;
   bodyClassName?: string;
   headerSlot?: ReactNode;
@@ -333,6 +334,7 @@ export function RichEditor({
   onPhotoClick,
   photoLabel = "Photo",
   toolbarRightSlot,
+  subToolbarSlot,
   toolbarClassName = "border-b border-border/80 px-4 py-3 sm:px-6",
   bodyClassName = "space-y-4 px-6 py-8 sm:px-12 sm:py-10",
   headerSlot,
@@ -781,15 +783,17 @@ export function RichEditor({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
+        <div className="flex flex-wrap items-center gap-1 sm:gap-2 lg:gap-3">
           {onPhotoClick && (
             <button
               type="button"
               onClick={onPhotoClick}
-              className="inline-flex items-center gap-1.5 text-sm text-foreground/80 transition hover:text-primary"
+              title={photoLabel}
+              aria-label={photoLabel}
+              className="inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm text-foreground/80 transition hover:bg-secondary hover:text-primary lg:px-2 lg:py-1"
             >
               <ImagePlus className="size-4 text-sepia" />
-              <span>{photoLabel}</span>
+              <span className="hidden lg:inline">{photoLabel}</span>
             </button>
           )}
 
@@ -800,15 +804,24 @@ export function RichEditor({
               syncFormats();
               setLinkPromptOpen((o) => !o);
             }}
-            className="inline-flex items-center gap-1.5 text-sm text-foreground/80 transition hover:text-primary"
+            title="Link"
+            aria-label="Link"
+            className={`inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm transition lg:px-2 lg:py-1 ${
+              linkPromptOpen
+                ? "bg-secondary text-primary shadow-2xs"
+                : "text-foreground/80 hover:bg-secondary hover:text-primary"
+            }`}
           >
             <Link2 className="size-4 text-sepia" />
-            <span>Link</span>
+            <span className="hidden lg:inline">Link</span>
           </button>
 
           {toolbarRightSlot}
         </div>
       </div>
+
+      {/* Optional Sub-Toolbar Slot (e.g. Voice Recorder Strip) */}
+      {subToolbarSlot}
 
       {/* Optional Link / Inline Image URL Insertion Bar */}
       {linkPromptOpen && (

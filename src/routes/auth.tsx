@@ -32,6 +32,7 @@ import {
   verifyEmailSecurityChallengeOnServer,
 } from "@/lib/security-questions";
 import {
+  formatAuthErrorMessage,
   formatLockoutCountdown,
   formatLockoutDuration,
   signinSecurityPreflight,
@@ -362,7 +363,7 @@ function AuthPage() {
       }
       router.navigate({ to: "/app", replace: true });
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Something went wrong");
+      toast.error(formatAuthErrorMessage(err, "Something went wrong"));
     } finally {
       setLoading(false);
     }

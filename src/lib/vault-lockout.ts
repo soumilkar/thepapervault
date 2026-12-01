@@ -402,23 +402,50 @@ export async function reportVaultUnlockSucceeded(userId: string, verifier?: stri
   clearCachedLocalLockoutStatus(userId);
 }
 
+export function formatAuthErrorMessage(err: unknown, fallback = "Something went wrong"): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === "object" && err !== null && "message" in err
+        ? String((err as { message?: unknown }).message || "")
+        : typeof err === "string"
+          ? err
+          : "";
+  const lower = raw.toLowerCase();
+  if (
+    lower === "failed to fetch" ||
+    lower === "fetch failed" ||
+    lower === "load failed" ||
+    lower.includes("networkerror") ||
+    lower.includes("err_name_not_resolved")
+  ) {
+    return "Unable to reach the authentication server. Your Supabase project may be paused or offline — please restore it in your Supabase dashboard.";
+  }
+  return raw || fallback;
+}
+
 export async function signinSecurityPreflight(
   email: string,
   password: string,
 ): Promise<SigninPreflightResult> {
-  const res = await fetch(`/api/storage-proxy?action=signin-security-preflight`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      email: email.trim().toLowerCase(),
-      password,
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/api/storage-proxy?action=signin-security-preflight`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: email.trim().toLowerCase(),
+        password,
+      }),
+    });
+  } catch (err) {
+    throw new Error(formatAuthErrorMessage(err, "Unable to reach the sign-in server."));
+  }
   const data = (await res.json().catch(() => ({}))) as Partial<SigninPreflightResult> & {
     error?: string;
   };
   if (!res.ok) {
-    throw new Error(data.error || "Invalid login credentials");
+    throw new Error(formatAuthErrorMessage(data.error, "Invalid login credentials"));
   }
   return data as SigninPreflightResult;
 }
@@ -429,21 +456,28 @@ export async function signinSecurityVerify(params: {
   verifiers: string[];
   combined_verifier: string;
 }): Promise<SigninVerifyResult> {
-  const res = await fetch(`/api/storage-proxy?action=signin-security-verify`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      email: params.email.trim().toLowerCase(),
-      password: params.password,
-      verifiers: params.verifiers,
-      combined_verifier: params.combined_verifier,
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/api/storage-proxy?action=signin-security-verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: params.email.trim().toLowerCase(),
+        password: params.password,
+        verifiers: params.verifiers,
+        combined_verifier: params.combined_verifier,
+      }),
+    });
+  } catch (err) {
+    throw new Error(formatAuthErrorMessage(err, "Unable to reach the verification server."));
+  }
   const data = (await res.json().catch(() => ({}))) as Partial<SigninVerifyResult> & {
     error?: string;
   };
   if (!res.ok) {
-    throw new Error(data.error || "One or more security question answers did not match.");
+    throw new Error(
+      formatAuthErrorMessage(data.error, "One or more security question answers did not match."),
+    );
   }
   return data as SigninVerifyResult;
 }

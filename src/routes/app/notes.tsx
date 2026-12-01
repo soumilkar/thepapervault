@@ -39,6 +39,18 @@ import {
 } from "@/lib/crypto";
 import { folderOptions, folderWithDescendants, type FolderRow } from "@/lib/folders";
 import { transcribeHandwritingFile } from "@/lib/handwriting-ocr";
+import { VoiceNoteList } from "@/components/VoiceNotePlayer";
+import {
+  useVoiceNoteRecorder,
+  VoiceMicButton,
+  VoiceRecorderBar,
+} from "@/components/VoiceNoteRecorder";
+import {
+  deleteUploadedVoiceNotes,
+  normalizeVoiceNotes,
+  readEncryptedVoiceDraft,
+  type VoiceNoteAttachment,
+} from "@/lib/voice-notes";
 
 const NONE = "__none__";
 
@@ -109,7 +121,14 @@ function getNoteOneLinePreview(content: string): string {
   return stripped || "No additional text";
 }
 
-type Payload = { t?: string; c?: string; g?: string[]; ii?: string; im?: string };
+type Payload = {
+  t?: string;
+  c?: string;
+  g?: string[];
+  ii?: string;
+  im?: string;
+  vn?: VoiceNoteAttachment[];
+};
 type Note = {
   id: string;
   title: string;
@@ -118,6 +137,7 @@ type Note = {
   image_url: string | null;
   image_iv: string | null;
   image_mime: string | null;
+  voice_notes: VoiceNoteAttachment[];
   folder_id: string | null;
   created_at: string;
   updated_at: string;
@@ -145,6 +165,7 @@ function NotesPage() {
     tags: string;
     folderId: string | null;
     activeNoteId?: string | null;
+    voiceNotes?: VoiceNoteAttachment[];
   };
   const [draft, setDraft, clearDraft] = useBrowserDraft<NoteDraft>(
     `papervault:note-draft:${user.id}`,
@@ -154,13 +175,21 @@ function NotesPage() {
       tags: "",
       folderId: null,
       activeNoteId: null,
+      voiceNotes: [],
     },
   );
   const { title, content, tags, folderId, activeNoteId: draftActiveNoteId } = draft;
+  const draftVoiceNotes = useMemo(() => normalizeVoiceNotes(draft.voiceNotes), [draft.voiceNotes]);
   const setTitle = (value: string) => setDraft((c) => ({ ...c, title: value }));
   const setContent = (value: string) => setDraft((c) => ({ ...c, content: value }));
   const setTags = (value: string) => setDraft((c) => ({ ...c, tags: value }));
   const setFolderId = (value: string | null) => setDraft((c) => ({ ...c, folderId: value }));
+  const setDraftVoiceNotes = useCallback(
+    (updater: (prev: VoiceNoteAttachment[]) => VoiceNoteAttachment[]) => {
+      setDraft((c) => ({ ...c, voiceNotes: updater(normalizeVoiceNotes(c.voiceNotes)) }));
+    },
+    [setDraft],
+  );
 
   const [image, setImage] = useState<File | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
@@ -182,6 +211,8 @@ function NotesPage() {
   const [sFolderId, setSFolderId] = useState<string | null>(null);
   const [sImage, setSImage] = useState<File | null>(null);
   const [sImagePreview, setSImagePreview] = useState<string | null>(null);
+  const [sVoiceNotes, setSVoiceNotes] = useState<VoiceNoteAttachment[]>([]);
+  const pendingRemovedVoiceNotesRef = useRef<VoiceNoteAttachment[]>([]);
   const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
   const [linkPromptOpen, setLinkPromptOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState("");
@@ -287,6 +318,7 @@ function NotesPage() {
             image_url: r.image_url,
             image_iv: p.ii ?? null,
             image_mime: p.im ?? null,
+            voice_notes: normalizeVoiceNotes(p.vn),
             folder_id: r.folder_id,
             created_at: r.created_at,
             updated_at: r.updated_at,
@@ -354,7 +386,7 @@ function NotesPage() {
     }
 
     // If user is not actively typing an unsaved draft, show the most recently saved/updated note
-    if (!title.trim() && !content.trim()) {
+    if (!title.trim() && !content.trim() && draftVoiceNotes.length === 0) {
       const latest = [...list].sort(
         (a, b) =>
           new Date(b.updated_at || b.created_at).getTime() -
@@ -364,7 +396,15 @@ function NotesPage() {
         setSelectedNoteId(latest.id);
       }
     }
-  }, [notes.data, isCreatingNew, selectedNoteId, draftActiveNoteId, title, content]);
+  }, [
+    notes.data,
+    isCreatingNew,
+    selectedNoteId,
+    draftActiveNoteId,
+    title,
+    content,
+    draftVoiceNotes.length,
+  ]);
 
   // Sync active note fields when selection changes
   useEffect(() => {
@@ -374,6 +414,8 @@ function NotesPage() {
       setSTags(activeNote.tags.join(", "));
       setSFolderId(activeNote.folder_id);
       setSImage(null);
+      setSVoiceNotes(activeNote.voice_notes);
+      pendingRemovedVoiceNotesRef.current = [];
     }
   }, [activeNote]);
 
@@ -387,6 +429,8 @@ function NotesPage() {
       setSTags(n.tags.join(", "));
       setSFolderId(n.folder_id);
       setSImage(null);
+      setSVoiceNotes(n.voice_notes);
+      pendingRemovedVoiceNotesRef.current = [];
       setSheetEditing(editMode);
       setBrowseOpen(false);
     },
@@ -409,6 +453,7 @@ function NotesPage() {
     content: string;
     tags: string;
     folderId: string | null;
+    voiceNotes: VoiceNoteAttachment[];
     image: File | null;
     optimisticImagePath: string | null;
   };
@@ -438,6 +483,7 @@ function NotesPage() {
         c: vars.content,
         g: tagArr,
         ...(img ? { ii: img.iv, im: img.mime } : {}),
+        ...(vars.voiceNotes.length > 0 ? { vn: vars.voiceNotes } : {}),
       };
       const { ct, iv } = await encryptText(key, JSON.stringify(payload));
       const { data: inserted, error } = await supabase
@@ -480,6 +526,7 @@ function NotesPage() {
         image_url: img?.path ?? null,
         image_iv: img?.iv ?? null,
         image_mime: img?.mime ?? null,
+        voice_notes: vars.voiceNotes,
         folder_id: vars.folderId,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -512,6 +559,7 @@ function NotesPage() {
         image_url: vars.optimisticImagePath,
         image_iv: null,
         image_mime: vars.image?.type ?? null,
+        voice_notes: vars.voiceNotes,
         folder_id: vars.folderId,
         created_at: nowIso,
         updated_at: nowIso,
@@ -527,6 +575,7 @@ function NotesPage() {
       setSContent(optimisticNote.content);
       setSTags(optimisticNote.tags.join(", "));
       setSFolderId(optimisticNote.folder_id);
+      setSVoiceNotes(optimisticNote.voice_notes);
       setSheetEditing(false);
       setDraft({
         title: "",
@@ -534,6 +583,7 @@ function NotesPage() {
         tags: "",
         folderId: null,
         activeNoteId: optimisticNote.id,
+        voiceNotes: [],
       });
       setImage(null);
       setDraftPreview(false);
@@ -579,6 +629,7 @@ function NotesPage() {
       content: string;
       tags: string;
       folder_id: string | null;
+      voiceNotes?: VoiceNoteAttachment[];
       newImage?: File | null;
       optimisticImagePath?: string | null;
     }): Promise<Note> => {
@@ -588,6 +639,7 @@ function NotesPage() {
         .map((t) => t.trim())
         .filter(Boolean);
       const n = vars.note;
+      const nextVoiceNotes = vars.voiceNotes ?? n.voice_notes;
       let imgUrl = n.image_url;
       let imgIv = n.image_iv;
       let imgMime = n.image_mime;
@@ -639,6 +691,7 @@ function NotesPage() {
         c: vars.content,
         g: tagArr,
         ...(imgIv ? { ii: imgIv, im: imgMime ?? undefined } : {}),
+        ...(nextVoiceNotes.length > 0 ? { vn: nextVoiceNotes } : {}),
       };
       const updatedAt = new Date().toISOString();
       const { ct, iv } = await encryptText(key, JSON.stringify(payload));
@@ -656,6 +709,11 @@ function NotesPage() {
         .eq("id", n.id)
         .eq("user_id", user.id);
       if (error) throw error;
+      if (pendingRemovedVoiceNotesRef.current.length > 0) {
+        const toDelete = pendingRemovedVoiceNotesRef.current;
+        pendingRemovedVoiceNotesRef.current = [];
+        void deleteUploadedVoiceNotes(toDelete);
+      }
       return {
         ...n,
         title: vars.title,
@@ -664,6 +722,7 @@ function NotesPage() {
         image_url: imgUrl,
         image_iv: imgIv,
         image_mime: imgMime,
+        voice_notes: nextVoiceNotes,
         folder_id: vars.folder_id,
         updated_at: updatedAt,
       };
@@ -689,6 +748,7 @@ function NotesPage() {
         content: vars.content,
         tags: tagArr,
         folder_id: vars.folder_id,
+        voice_notes: vars.voiceNotes ?? vars.note.voice_notes,
         image_url: vars.newImage
           ? (vars.optimisticImagePath ?? vars.note.image_url)
           : vars.note.image_url,
@@ -744,6 +804,9 @@ function NotesPage() {
         } catch {
           // ignore
         }
+      }
+      if (note.voice_notes.length > 0) {
+        void deleteUploadedVoiceNotes(note.voice_notes);
       }
       const { error } = await supabase
         .from("notes")
@@ -960,6 +1023,59 @@ function NotesPage() {
     [activeNote, sheetEditing, sContent, content, setDraft],
   );
 
+  const voiceDraftScope = activeNote ? `notes:${activeNote.id}` : "notes:new";
+  const voiceRecorder = useVoiceNoteRecorder({
+    userId: user.id,
+    draftScope: voiceDraftScope,
+    vaultKey: key,
+    enabled: !!key,
+    onUploaded: (attachment) => {
+      if (activeNote) {
+        setSVoiceNotes((prev) =>
+          prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
+        );
+        setSheetEditing(true);
+      } else {
+        setDraftVoiceNotes((prev) =>
+          prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
+        );
+      }
+    },
+  });
+
+  const handleRemoveVoiceNote = useCallback(
+    (voiceId: string) => {
+      if (activeNote) {
+        const target = sVoiceNotes.find((v) => v.id === voiceId);
+        if (target) {
+          pendingRemovedVoiceNotesRef.current.push(target);
+        }
+        setSVoiceNotes((prev) => prev.filter((v) => v.id !== voiceId));
+      } else {
+        const target = draftVoiceNotes.find((v) => v.id === voiceId);
+        if (target) {
+          void deleteUploadedVoiceNotes([target]);
+        }
+        setDraftVoiceNotes((prev) => prev.filter((v) => v.id !== voiceId));
+      }
+    },
+    [activeNote, sVoiceNotes, draftVoiceNotes, setDraftVoiceNotes],
+  );
+
+  // If user returns to Notes with an unfinished voice recording for a new note, keep composer open
+  const checkedNewVoiceDraftRef = useRef(false);
+  useEffect(() => {
+    if (!key || checkedNewVoiceDraftRef.current) return;
+    checkedNewVoiceDraftRef.current = true;
+    void readEncryptedVoiceDraft(user.id, "notes:new").then((rec) => {
+      if (rec && rec.segments.length > 0) {
+        setIsCreatingNew(true);
+        setSelectedNoteId(null);
+        setSheetEditing(true);
+      }
+    });
+  }, [key, user.id]);
+
   const totalNotesCount = filtered.length;
   const activeFolderValue = (activeNote ? sFolderId : folderId) ?? NONE;
   const hasActiveNoteChanges =
@@ -969,6 +1085,8 @@ function NotesPage() {
       sTags !== activeNote.tags.join(", ") ||
       sFolderId !== activeNote.folder_id ||
       sImage !== null ||
+      sVoiceNotes.length !== activeNote.voice_notes.length ||
+      voiceRecorder.hasDraft ||
       sheetEditing);
 
   return (
@@ -1562,7 +1680,18 @@ function NotesPage() {
             onClick={() => {
               if (activeNote) {
                 setConfirmDeleteActive(true);
-              } else if (title || content || tags || image) {
+              } else if (
+                title ||
+                content ||
+                tags ||
+                image ||
+                draftVoiceNotes.length > 0 ||
+                voiceRecorder.hasDraft
+              ) {
+                if (draftVoiceNotes.length > 0) {
+                  void deleteUploadedVoiceNotes(draftVoiceNotes);
+                }
+                void voiceRecorder.discard();
                 clearDraft();
                 setImage(null);
                 toast.success("Draft cleared");
@@ -1579,69 +1708,91 @@ function NotesPage() {
 
       {/* Main Studio Sheet: Clean View Mode or Instant WYSIWYG RichEditor */}
       {activeNote && !sheetEditing && !isCreatingNew ? (
-        <div className="space-y-6 rounded-2xl border border-border bg-card p-6 shadow-sm sm:p-8">
-          <div className="border-b border-border/60 pb-4">
-            <h2 className="break-words font-serif text-3xl leading-tight text-primary sm:text-4xl">
-              {activeNote.title || "Untitled"}
-            </h2>
-          </div>
+        <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+          <VoiceRecorderBar recorder={voiceRecorder} />
+          <div className="space-y-6 p-6 sm:p-8">
+            <div className="border-b border-border/60 pb-4">
+              <h2 className="break-words font-serif text-3xl leading-tight text-primary sm:text-4xl">
+                {activeNote.title || "Untitled"}
+              </h2>
+            </div>
 
-          <div className="min-h-[200px]">
-            {activeNote.content ? (
-              <RichText className="text-foreground/90">{activeNote.content}</RichText>
-            ) : (
-              <p className="italic text-muted-foreground/60">(No content)</p>
+            <div className="min-h-[200px] space-y-4">
+              {activeNote.content ? (
+                <RichText className="text-foreground/90">{activeNote.content}</RichText>
+              ) : activeNote.voice_notes.length === 0 ? (
+                <p className="italic text-muted-foreground/60">(No content)</p>
+              ) : null}
+
+              <VoiceNoteList voiceNotes={activeNote.voice_notes} cryptoKey={key} />
+            </div>
+
+            {activeNote.image_url && (
+              <NoteImage
+                path={activeNote.image_url}
+                iv={activeNote.image_iv}
+                mime={activeNote.image_mime}
+                cryptoKey={key}
+                framed
+              />
             )}
-          </div>
 
-          {activeNote.image_url && (
-            <NoteImage
-              path={activeNote.image_url}
-              iv={activeNote.image_iv}
-              mime={activeNote.image_mime}
-              cryptoKey={key}
-              framed
-            />
-          )}
-
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-4 text-xs uppercase tracking-wide text-muted-foreground">
-            <span>
-              {(() => {
-                const words = activeNote.content.trim()
-                  ? activeNote.content.trim().split(/\s+/).length
-                  : 0;
-                return `${words} ${words === 1 ? "word" : "words"}`;
-              })()}
-            </span>
-            <span className="normal-case tracking-normal text-muted-foreground/75">
-              Saved {formatSheetDate(activeNote.updated_at || activeNote.created_at)}
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-4 text-xs uppercase tracking-wide text-muted-foreground">
+              <span>
+                {(() => {
+                  const words = activeNote.content.trim()
+                    ? activeNote.content.trim().split(/\s+/).length
+                    : 0;
+                  return `${words} ${words === 1 ? "word" : "words"}`;
+                })()}
+              </span>
+              <span className="normal-case tracking-normal text-muted-foreground/75">
+                Saved {formatSheetDate(activeNote.updated_at || activeNote.created_at)}
+              </span>
+            </div>
           </div>
         </div>
       ) : (
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
+            let pendingAttachment: VoiceNoteAttachment | null = null;
+            if (voiceRecorder.hasDraft) {
+              pendingAttachment = await voiceRecorder.finishAndSave();
+            }
             if (activeNote) {
+              const nextVoiceNotes = pendingAttachment
+                ? [...sVoiceNotes.filter((v) => v.id !== pendingAttachment.id), pendingAttachment]
+                : sVoiceNotes;
               update.mutate({
                 note: activeNote,
                 title: sTitle,
                 content: sContent,
                 tags: sTags,
                 folder_id: sFolderId,
+                voiceNotes: nextVoiceNotes,
                 newImage: sImage,
                 optimisticImagePath: sImage ? `${user.id}/${crypto.randomUUID()}.bin` : null,
               });
-            } else if (content.trim() || title.trim() || image) {
-              create.mutate({
-                id: crypto.randomUUID(),
-                title,
-                content,
-                tags,
-                folderId,
-                image,
-                optimisticImagePath: image ? `${user.id}/${crypto.randomUUID()}.bin` : null,
-              });
+            } else {
+              const nextVoiceNotes = pendingAttachment
+                ? [
+                    ...draftVoiceNotes.filter((v) => v.id !== pendingAttachment.id),
+                    pendingAttachment,
+                  ]
+                : draftVoiceNotes;
+              if (content.trim() || title.trim() || image || nextVoiceNotes.length > 0) {
+                create.mutate({
+                  id: crypto.randomUUID(),
+                  title,
+                  content,
+                  tags,
+                  folderId,
+                  voiceNotes: nextVoiceNotes,
+                  image,
+                  optimisticImagePath: image ? `${user.id}/${crypto.randomUUID()}.bin` : null,
+                });
+              }
             }
           }}
           className="rounded-2xl border border-border bg-card shadow-sm"
@@ -1675,28 +1826,33 @@ function NotesPage() {
             onPhotoClick={() => fileInputRef.current?.click()}
             photoLabel="Photo"
             toolbarRightSlot={
-              <button
-                type="button"
-                disabled={!!ocrProgress}
-                onClick={() => ocrInputRef.current?.click()}
-                title="Convert handwritten images to text (supports multiple images)"
-                className="inline-flex items-center gap-1.5 text-sm text-foreground/80 transition hover:text-primary disabled:opacity-50"
-              >
-                {ocrProgress ? (
-                  <>
-                    <Loader2 className="size-4 animate-spin text-sepia" />
-                    <span>
-                      Scanning {ocrProgress.current}/{ocrProgress.total}...
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <ScanText className="size-4 text-sepia" />
-                    <span>Handwriting</span>
-                  </>
-                )}
-              </button>
+              <>
+                <VoiceMicButton recorder={voiceRecorder} disabled={!key} />
+                <button
+                  type="button"
+                  disabled={!!ocrProgress}
+                  onClick={() => ocrInputRef.current?.click()}
+                  title="Convert handwritten images to text (supports multiple images)"
+                  aria-label="Handwriting"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm text-foreground/80 transition hover:bg-secondary hover:text-primary disabled:opacity-50 lg:px-2 lg:py-1"
+                >
+                  {ocrProgress ? (
+                    <>
+                      <Loader2 className="size-4 animate-spin text-sepia" />
+                      <span className="hidden lg:inline">
+                        Scanning {ocrProgress.current}/{ocrProgress.total}...
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <ScanText className="size-4 text-sepia" />
+                      <span className="hidden lg:inline">Handwriting</span>
+                    </>
+                  )}
+                </button>
+              </>
             }
+            subToolbarSlot={<VoiceRecorderBar recorder={voiceRecorder} />}
             headerSlot={
               <textarea
                 ref={titleInputRef}
@@ -1721,6 +1877,12 @@ function NotesPage() {
             }
             footerSlot={
               <>
+                <VoiceNoteList
+                  voiceNotes={activeNote ? sVoiceNotes : draftVoiceNotes}
+                  cryptoKey={key}
+                  onRemove={handleRemoveVoiceNote}
+                />
+
                 {/* Attached image preview for new note or updated note */}
                 {(activeNote ? sImagePreview : imagePreview) && (
                   <div className="relative rounded-2xl border border-border bg-secondary/35 p-3 sm:p-4">
@@ -1771,6 +1933,8 @@ function NotesPage() {
                           setSTags(activeNote.tags.join(", "));
                           setSFolderId(activeNote.folder_id);
                           setSImage(null);
+                          setSVoiceNotes(activeNote.voice_notes);
+                          pendingRemovedVoiceNotesRef.current = [];
                           setSheetEditing(false);
                         }}
                         className="flex items-center gap-1 rounded-lg border border-border px-3.5 py-2 text-sm hover:bg-secondary"
@@ -1780,7 +1944,11 @@ function NotesPage() {
                     )}
                     <button
                       type="submit"
-                      disabled={(activeNote ? update.isPending : create.isPending) || !key}
+                      disabled={
+                        (activeNote ? update.isPending : create.isPending) ||
+                        voiceRecorder.status === "saving" ||
+                        !key
+                      }
                       className="rounded-xl bg-primary px-5 py-2 text-sm font-medium text-primary-foreground shadow-sm transition hover:opacity-95 disabled:opacity-50"
                     >
                       {activeNote

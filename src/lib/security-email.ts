@@ -105,9 +105,11 @@ export async function sendVaultLockoutEmail(params: {
   // 1. Primary: Resend API (when RESEND_API_KEY is configured)
   const resendKey = readServerEnv("RESEND_API_KEY", params.request);
   if (resendKey) {
-    const fromAddr =
-      readServerEnv("RESEND_FROM_EMAIL", params.request) ||
-      "The PaperVault Security <onboarding@resend.dev>";
+    const rawFrom = readServerEnv("RESEND_FROM_EMAIL", params.request);
+    const isValidFrom =
+      /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(rawFrom) ||
+      /^[^<>@]{1,100}<[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>$/.test(rawFrom);
+    const fromAddr = isValidFrom ? rawFrom : "The PaperVault Security <onboarding@resend.dev>";
     try {
       const res = await fetch("https://api.resend.com/emails", {
         method: "POST",
@@ -135,22 +137,38 @@ export async function sendVaultLockoutEmail(params: {
   const webhookUrl = readServerEnv("EMAIL_WEBHOOK_URL", params.request);
   if (webhookUrl) {
     try {
-      const res = await fetch(webhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          event: "vault_locked_out",
-          to: cleanEmail,
-          subject: content.subject,
-          text: content.text,
-          html: content.html,
-          lockedUntil: params.lockedUntil,
-          lockDurationMs: params.lockDurationMs,
-          lockoutCount: params.lockoutCount,
-        }),
-      });
-      if (res.ok) {
-        return { sent: true, method: "webhook" };
+      const parsedWebhook = new URL(webhookUrl);
+      const host = parsedWebhook.hostname.toLowerCase();
+      const isPrivateHost =
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "::1" ||
+        host === "0.0.0.0" ||
+        host === "169.254.169.254" ||
+        host.startsWith("10.") ||
+        host.startsWith("192.168.") ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+      if (
+        (parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:") &&
+        !isPrivateHost
+      ) {
+        const res = await fetch(parsedWebhook.toString(), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            event: "vault_locked_out",
+            to: cleanEmail,
+            subject: content.subject,
+            text: content.text,
+            html: content.html,
+            lockedUntil: params.lockedUntil,
+            lockDurationMs: params.lockDurationMs,
+            lockoutCount: params.lockoutCount,
+          }),
+        });
+        if (res.ok) {
+          return { sent: true, method: "webhook" };
+        }
       }
     } catch {
       // fall through

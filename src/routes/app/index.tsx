@@ -2,6 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { memo, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { getFreshAccessToken } from "@/lib/offline-supabase";
 import {
   BookOpen,
   Image as ImageIcon,
@@ -73,12 +74,36 @@ function Dashboard() {
   const counts = useQuery({
     queryKey: ["dashboard-counts", user.id],
     queryFn: async () => {
-      const [n, b, g, d, u] = await Promise.all([
+      const fetchAuthoritativeUserCount = async (): Promise<number> => {
+        if (typeof navigator === "undefined" || navigator.onLine) {
+          try {
+            const token = await getFreshAccessToken();
+            if (token) {
+              const res = await fetch("/api/storage-proxy?action=user-count", {
+                headers: { Authorization: `Bearer ${token}` },
+              });
+              if (res.ok) {
+                const payload = (await res.json()) as { count?: number };
+                if (typeof payload.count === "number" && Number.isFinite(payload.count)) {
+                  return payload.count;
+                }
+              }
+            }
+          } catch {
+            // fallback below
+          }
+        }
+        const { count, data } = await supabase.from("profiles").select("id", { count: "exact" });
+        if (typeof count === "number" && count > 0) return count;
+        return data?.length ?? 1;
+      };
+
+      const [n, b, g, d, totalUsers] = await Promise.all([
         supabase.from("notes").select("id,image_urls").eq("user_id", user.id),
         supabase.from("blog_posts").select("id").eq("user_id", user.id),
         supabase.from("gallery_images").select("id,storage_path").eq("user_id", user.id),
         supabase.from("diary_entries").select("id,image_urls").eq("user_id", user.id),
-        supabase.from("profiles").select("id"),
+        fetchAuthoritativeUserCount(),
       ]);
 
       const uniquePhotoPaths = new Set<string>();
@@ -100,7 +125,7 @@ function Dashboard() {
         notes: n.data?.length ?? 0,
         blog: b.data?.length ?? 0,
         gallery: uniquePhotoPaths.size,
-        totalUsers: u.data?.length ?? 0,
+        totalUsers,
       };
     },
   });

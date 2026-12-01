@@ -72,7 +72,7 @@ function withSecurityHeaders(response: Response): Response {
   if (!headers.has("Permissions-Policy")) {
     headers.set(
       "Permissions-Policy",
-      "camera=(self), microphone=(), geolocation=(), interest-cohort=(), payment=(), usb=()",
+      "camera=(self), microphone=(self), geolocation=(), interest-cohort=(), payment=(), usb=()",
     );
   }
   if (!headers.has("Content-Security-Policy")) {
