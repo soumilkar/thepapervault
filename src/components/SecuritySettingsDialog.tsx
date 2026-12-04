@@ -965,7 +965,7 @@ export function SecuritySettingsDialog({
                         >
                           <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-accent">
                             <span>Question {idx + 1}</span>
-                            <span>PBKDF2-SHA256 (250k rounds)</span>
+                            <span>PBKDF2-SHA512 + SHA3-512 (310k)</span>
                           </div>
                           <p className="mt-0.5 font-medium text-primary">{q.question}</p>
                         </div>
@@ -1027,9 +1027,9 @@ export function SecuritySettingsDialog({
                   <form onSubmit={handleSaveSecurityQuestions} className="space-y-3.5">
                     <p className="text-xs leading-relaxed text-muted-foreground">
                       Choose 3 hard personal memory questions. Answers are salted and stretched with{" "}
-                      <strong>250,000 rounds of PBKDF2-HMAC-SHA256</strong> on your device—plaintext
-                      answers never leave your browser. Questions automatically depreciate after{" "}
-                      <strong>6 months</strong>.
+                      <strong>310,000 rounds of PBKDF2-HMAC-SHA512 &amp; SHA3-512</strong> on your
+                      device—plaintext answers never leave your browser. Questions automatically
+                      depreciate after <strong>6 months</strong>.
                     </p>
 
                     <SecurityQuestionsPicker
@@ -1179,52 +1179,54 @@ export function SecuritySettingsDialog({
                   <div className="rounded-lg border border-border/80 bg-card/80 p-3 space-y-1">
                     <div className="flex items-center gap-1.5 font-semibold text-primary">
                       <Lock className="size-3.5 text-accent" />
-                      <span>1. AES-256-GCM Client-Side Encryption</span>
+                      <span>1. Post-Quantum ML-KEM-1024 + AES-256-GCM</span>
                     </div>
                     <p>
-                      Every private diary entry, note, folder name, gallery photo, companion chat
-                      message, and local browser draft is encrypted inside your browser using{" "}
-                      <strong>256-bit AES-GCM</strong> with a fresh 96-bit random IV before it ever
-                      leaves your device.
+                      Every private diary entry, note, voice note, folder name, gallery photo,
+                      companion chat message, and browser draft is encrypted on-device with{" "}
+                      <strong>NIST FIPS 203 ML-KEM-1024</strong> key encapsulation,{" "}
+                      <strong>SHAKE256</strong>, and <strong>AES-256-GCM</strong> before leaving
+                      your device.
                     </p>
                   </div>
 
                   <div className="rounded-lg border border-border/80 bg-card/80 p-3 space-y-1">
                     <div className="flex items-center gap-1.5 font-semibold text-primary">
                       <KeyRound className="size-3.5 text-accent" />
-                      <span>2. 250,000-Round Key Stretching</span>
+                      <span>2. Post-Quantum Key Derivation</span>
                     </div>
                     <p>
-                      Your Vault Passphrase is never transmitted. Instead, WebCrypto stretches it
-                      through <strong>250,000 rounds of PBKDF2-HMAC-SHA256</strong> with a 128-bit
-                      cryptographic salt to derive a non-extractable in-memory key.
+                      Your Vault Passphrase is never transmitted. WebCrypto stretches it through{" "}
+                      <strong>310,000 rounds of PBKDF2-HMAC-SHA512</strong> with a 256-bit salt and
+                      expands keys via <strong>SHAKE256</strong> to derive your in-memory AES-256
+                      and ML-KEM-1024 keys.
                     </p>
                   </div>
 
                   <div className="rounded-lg border border-border/80 bg-card/80 p-3 space-y-1">
                     <div className="flex items-center gap-1.5 font-semibold text-primary">
                       <ShieldCheck className="size-3.5 text-accent" />
-                      <span>3. Salted Security Questions &amp; 6-Month Rotation</span>
+                      <span>3. Hybrid PQC Transport &amp; Security Questions</span>
                     </div>
                     <p>
-                      Your 3 security question answers are normalized, salted individually and
-                      jointly, and hashed with 250,000 rounds of PBKDF2-HMAC-SHA256 on your device.
-                      Questions depreciate every <strong>6 months</strong> (while keeping your
-                      previous set active for recovery if you haven&apos;t logged in yet) and gate
-                      both sign-in password resets and vault passphrase recovery.
+                      Companion chats and handwriting OCR use{" "}
+                      <strong>ML-KEM-1024 + ECDH P-256</strong> hybrid transport encryption with{" "}
+                      <strong>HKDF-SHA-512</strong>. Your 3 security answers are hashed on-device
+                      with 310,000 rounds of PBKDF2-HMAC-SHA512 &amp; SHA3-512 and rotate every{" "}
+                      <strong>6 months</strong>.
                     </p>
                   </div>
 
                   <div className="rounded-lg border border-border/80 bg-card/80 p-3 space-y-1">
                     <div className="flex items-center gap-1.5 font-semibold text-primary">
                       <Sparkles className="size-3.5 text-accent" />
-                      <span>4. Auto-Lock &amp; Zero AI Scanning</span>
+                      <span>4. Auto-Lock, RAM Zeroization &amp; Zero AI Scanning</span>
                     </div>
                     <p>
-                      Your decrypted key resides only in volatile RAM and is wiped after{" "}
-                      <strong>15 minutes of inactivity</strong> or when you click Lock. No AI ever
-                      scans your diary or notes—only messages you explicitly send in the Companion
-                      tab are processed.
+                      Your ML-KEM-1024 secret key and AES key reside only in volatile RAM and are
+                      zeroized after <strong>15 minutes of inactivity</strong> or when you click
+                      Lock. No AI ever scans your diary or notes—only messages you explicitly send
+                      in the Companion tab are processed.
                     </p>
                   </div>
                 </div>

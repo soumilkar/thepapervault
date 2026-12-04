@@ -5,10 +5,12 @@ import {
   decryptText,
   deriveDataKey,
   encryptField,
+  encryptRawBytes,
   encryptText,
+  generatePqSalt,
   isEncryptedField,
   randomBytes,
-  toB64,
+  zeroizeVaultKey,
 } from "@/lib/crypto";
 import { getFreshAccessToken } from "@/lib/offline-supabase";
 import { clearAllEncryptedVoiceDrafts } from "@/lib/voice-notes";
@@ -35,9 +37,11 @@ const VAULT_META_BUCKET = "media";
 const vaultMetaStoragePath = (userId: string) => `${userId}/vault-meta.bin`;
 
 export function generateRecoveryKey(): string {
-  const bytes = randomBytes(24);
+  // 8 groups of 4 chars from 32-char unambiguous alphabet = 160 bits of entropy
+  // (combined with 310k PBKDF2-HMAC-SHA512 + ML-KEM-1024 wrapping for post-quantum resistance).
+  const bytes = randomBytes(32);
   const groups: string[] = [];
-  for (let g = 0; g < 6; g++) {
+  for (let g = 0; g < 8; g++) {
     let part = "";
     for (let i = 0; i < 4; i++) {
       const idx = bytes[g * 4 + i] % RECOVERY_ALPHABET.length;
@@ -60,15 +64,19 @@ export async function createRecoveryEnvelope(
   passphrase: string,
   recoveryKey: string,
 ): Promise<RecoveryEnvelope> {
-  const salt = toB64(randomBytes(16));
+  const salt = generatePqSalt();
   const wrappingKey = await deriveDataKey(normalizeRecoveryKey(recoveryKey), salt);
-  const { ct, iv } = await encryptText(wrappingKey, passphrase);
-  return {
-    salt,
-    iv,
-    ct,
-    created_at: new Date().toISOString(),
-  };
+  try {
+    const { ct, iv } = await encryptText(wrappingKey, passphrase);
+    return {
+      salt,
+      iv,
+      ct,
+      created_at: new Date().toISOString(),
+    };
+  } finally {
+    zeroizeVaultKey(wrappingKey);
+  }
 }
 
 export async function unwrapRecoveryEnvelope(
@@ -80,6 +88,8 @@ export async function unwrapRecoveryEnvelope(
     return await decryptText(wrappingKey, envelope.ct, envelope.iv);
   } catch {
     throw new Error("Invalid Recovery Key. Please check the code and try again.");
+  } finally {
+    zeroizeVaultKey(wrappingKey);
   }
 }
 
@@ -147,22 +157,6 @@ export async function writeRemoteVaultMeta(record: VaultMetaRecord): Promise<voi
       contentType: "application/octet-stream",
       upsert: true,
     });
-}
-
-async function encryptRawBytes(
-  key: CryptoKey,
-  plainBuffer: ArrayBuffer,
-): Promise<{ blob: Blob; iv: string }> {
-  const iv = randomBytes(12);
-  const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: iv as unknown as BufferSource, tagLength: 128 },
-    key,
-    plainBuffer,
-  );
-  return {
-    blob: new Blob([ct], { type: "application/octet-stream" }),
-    iv: toB64(iv),
-  };
 }
 
 async function reencryptStorageJsonFile(

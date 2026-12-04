@@ -15,9 +15,9 @@ import {
   deriveDataKey,
   deriveVerifier,
   encryptText,
-  randomBytes,
+  generatePqSalt,
   timingSafeEqualStr,
-  toB64,
+  zeroizeVaultKey,
 } from "@/lib/crypto";
 import { clearOfflineBlobUrls } from "@/lib/offline-supabase";
 import {
@@ -395,10 +395,10 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
   const setup = useCallback(
     async (passphrase: string): Promise<CryptoKey> => {
       if (passphrase.length < 8) throw new Error("Passphrase must be at least 8 characters");
-      const newKdfSalt = toB64(randomBytes(16));
-      let newVerifierSalt = toB64(randomBytes(16));
+      const newKdfSalt = generatePqSalt();
+      let newVerifierSalt = generatePqSalt();
       while (newVerifierSalt === newKdfSalt) {
-        newVerifierSalt = toB64(randomBytes(16));
+        newVerifierSalt = generatePqSalt();
       }
       const [newVerifier, dataKey] = await Promise.all([
         deriveVerifier(passphrase, newVerifierSalt),
@@ -592,18 +592,22 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
         throw new Error("Current passphrase is incorrect.");
       }
 
-      onProgress?.("Deriving new encryption keys...");
-      const newKdfSalt = toB64(randomBytes(16));
-      let newVerifierSalt = toB64(randomBytes(16));
+      onProgress?.("Deriving new post-quantum encryption keys...");
+      const newKdfSalt = generatePqSalt();
+      let newVerifierSalt = generatePqSalt();
       while (newVerifierSalt === newKdfSalt) {
-        newVerifierSalt = toB64(randomBytes(16));
+        newVerifierSalt = generatePqSalt();
       }
       const [newVerifier, newKey] = await Promise.all([
         deriveVerifier(newPassphrase, newVerifierSalt),
         deriveDataKey(newPassphrase, newKdfSalt),
       ]);
 
-      await reencryptUserVaultData(userId, oldKey, newKey, onProgress);
+      try {
+        await reencryptUserVaultData(userId, oldKey, newKey, onProgress);
+      } finally {
+        zeroizeVaultKey(oldKey);
+      }
 
       const activeRecKey = recoveryKey || generateRecoveryKey();
       const [envelope, encRecKey] = await Promise.all([
@@ -622,7 +626,7 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
         encrypted_recovery_key: encRecKey,
       });
 
-      clearCryptoCache();
+      clearCryptoCache({ preserveKey: newKey });
       setKdfSalt(newKdfSalt);
       setVerifier(newVerifier);
       setVerifierSalt(newVerifierSalt);
@@ -670,18 +674,22 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
       const oldPassphrase = await unwrapRecoveryEnvelope(activeEnvelope, recoveryKeyInput);
       const oldKey = await deriveDataKey(oldPassphrase, activeKdfSalt);
 
-      onProgress?.("Deriving new vault key...");
-      const newKdfSalt = toB64(randomBytes(16));
-      let newVerifierSalt = toB64(randomBytes(16));
+      onProgress?.("Deriving new post-quantum vault key...");
+      const newKdfSalt = generatePqSalt();
+      let newVerifierSalt = generatePqSalt();
       while (newVerifierSalt === newKdfSalt) {
-        newVerifierSalt = toB64(randomBytes(16));
+        newVerifierSalt = generatePqSalt();
       }
       const [newVerifier, newKey] = await Promise.all([
         deriveVerifier(newPassphrase, newVerifierSalt),
         deriveDataKey(newPassphrase, newKdfSalt),
       ]);
 
-      await reencryptUserVaultData(userId, oldKey, newKey, onProgress);
+      try {
+        await reencryptUserVaultData(userId, oldKey, newKey, onProgress);
+      } finally {
+        zeroizeVaultKey(oldKey);
+      }
 
       const formattedRecKey = recoveryKeyInput.trim().toUpperCase();
       const [newEnvelope, encRecKey] = await Promise.all([
@@ -699,7 +707,7 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
         encrypted_recovery_key: encRecKey,
       });
 
-      clearCryptoCache();
+      clearCryptoCache({ preserveKey: newKey });
       await reportVaultUnlockSucceeded(userId, newVerifier).catch(() => {});
       clearCachedLocalLockoutStatus(userId);
       setLockoutStatus(createDefaultLockoutStatus());
@@ -763,10 +771,10 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
       clearCryptoCache();
       qc.clear();
 
-      const newKdfSalt = toB64(randomBytes(16));
-      let newVerifierSalt = toB64(randomBytes(16));
+      const newKdfSalt = generatePqSalt();
+      let newVerifierSalt = generatePqSalt();
       while (newVerifierSalt === newKdfSalt) {
-        newVerifierSalt = toB64(randomBytes(16));
+        newVerifierSalt = generatePqSalt();
       }
       const [newVerifier, dataKey] = await Promise.all([
         deriveVerifier(newPassphrase, newVerifierSalt),

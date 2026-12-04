@@ -612,8 +612,8 @@ export function VaultGate({
           <h2 className="font-serif text-2xl text-primary">Answer Security Questions First</h2>
           <p className="text-xs leading-relaxed text-muted-foreground">
             Before resetting your vault passphrase, verify the 3 security questions linked to your
-            account. Your answers are verified locally in your browser using 250,000 rounds of
-            PBKDF2-HMAC-SHA256.
+            account. Your answers are verified locally in your browser using Post-Quantum
+            PBKDF2-HMAC-SHA512 &amp; SHA3-512.
           </p>
 
           <form onSubmit={onVerifySecurityQuestions} className="space-y-3.5">

@@ -301,10 +301,11 @@ export function SecurityQuestionsOnboardingModal({
           <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-card/80 p-3 text-[11px] leading-relaxed text-muted-foreground">
             <Lock className="mt-0.5 size-3.5 shrink-0 text-accent" />
             <span>
-              <strong>Zero-Knowledge Protection:</strong> Your answers are normalized and stretched
-              in your browser using <strong>250,000 rounds of PBKDF2-HMAC-SHA256</strong> with
-              unique cryptographic salts before leaving your device. Plaintext answers are never
-              transmitted or stored anywhere.
+              <strong>Post-Quantum Zero-Knowledge Protection:</strong> Your answers are normalized
+              and stretched in your browser using{" "}
+              <strong>310,000 rounds of PBKDF2-HMAC-SHA512 &amp; SHA3-512</strong> with 256-bit
+              salts before leaving your device. Plaintext answers are never transmitted or stored
+              anywhere.
             </span>
           </div>
 

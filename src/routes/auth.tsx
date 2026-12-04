@@ -658,9 +658,9 @@ function AuthPage() {
                   <span className="font-serif text-lg">Security Questions (6-Month Shield)</span>
                 </div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Choose 3 tough personal memory questions. Your answers are stretched with 250,000
-                  rounds of PBKDF2-SHA256 in your browser so no one can intercept them, and they are
-                  required whenever you reset a forgotten password.
+                  Choose 3 tough personal memory questions. Your answers are stretched with 310,000
+                  rounds of Post-Quantum PBKDF2-HMAC-SHA512 &amp; SHA3-512 in your browser so no one
+                  can intercept them, and they are required whenever you reset a forgotten password.
                 </p>
                 <SecurityQuestionsPicker
                   slots={signupQuestionSlots}

@@ -234,7 +234,7 @@ function ChatLayout() {
             <span className="truncate">Your companion</span>
           </h1>
           <p className="mt-1 text-xs uppercase tracking-wide text-muted-foreground">
-            end-to-end encrypted
+            post-quantum encrypted
           </p>
         </div>
       </div>

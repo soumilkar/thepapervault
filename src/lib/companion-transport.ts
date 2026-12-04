@@ -1,6 +1,12 @@
-// End-to-end authenticated transport envelope (Ephemeral ECDH P-256 + HKDF-SHA256 + AES-256-GCM)
+// Post-Quantum Hybrid End-to-End Authenticated Transport Envelope (Protocol v3)
+// Suite: NIST FIPS 203 ML-KEM-1024 (Level 5) + Ephemeral ECDH P-256 + HKDF-SHA-512 + SHA3-512 + AES-256-GCM
+//
 // Protects AI Companion prompts, diary context, chat history, handwriting OCR images, and streamed replies
-// against network interception, TLS-terminating middleboxes, header/token capture, tampering, and replay attacks.
+// against Harvest-Now-Decrypt-Later quantum adversaries, network interception, TLS-terminating middleboxes,
+// header/token capture, tampering, and replay attacks.
+
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
+import { sha3_512 } from "@noble/hashes/sha3.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -8,15 +14,40 @@ const dec = new TextDecoder();
 const buf = (v: Uint8Array): BufferSource => v as unknown as BufferSource;
 
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000; // 5 minutes anti-replay window
+const ML_KEM_1024_PUB_BYTES = 1568;
+const ML_KEM_1024_CT_BYTES = 1568;
+
+export const PQ_TRANSPORT_ALGORITHM = "ML-KEM-1024+ECDH-P256-HKDF-SHA512-AES256GCM";
+
+export interface ServerTransportPublicKeyResponse {
+  v: 3;
+  alg: string;
+  kid: string;
+  pub: string;
+  pqPub: string;
+}
 
 export interface EncryptedCompanionEnvelope {
-  v: 2;
+  v: 3;
   kid: string;
   epk: string;
+  pqCt: string;
   ts: number;
   salt: string;
   iv: string;
   ct: string;
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
+  return out;
 }
 
 function bytesToB64(bytes: ArrayBuffer | Uint8Array): string {
@@ -24,9 +55,12 @@ function bytesToB64(bytes: ArrayBuffer | Uint8Array): string {
   if (typeof Buffer !== "undefined") {
     return Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString("base64");
   }
-  let s = "";
-  for (let i = 0; i < view.length; i++) s += String.fromCharCode(view[i]);
-  return btoa(s);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < view.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...view.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(""));
 }
 
 function b64ToBytes(b64: string): Uint8Array {
@@ -55,53 +89,96 @@ function randomBytes(n: number): Uint8Array {
 }
 
 // ============================================================================
-// Server-side non-extractable ECDH P-256 keypair (private key never leaves RAM)
+// Server-side Hybrid Identity: ML-KEM-1024 + non-extractable ECDH P-256
+// Private keys live strictly in RAM and never leave the process.
 // ============================================================================
-interface ServerEcdhIdentity {
+interface ServerHybridIdentity {
   kid: string;
   pubB64: string;
-  privateKey: CryptoKey;
+  pqPubB64: string;
+  ecdhPrivateKey: CryptoKey;
+  pqSecretKey: Uint8Array;
 }
 
-let serverIdentityPromise: Promise<ServerEcdhIdentity> | null = null;
+let serverIdentityPromise: Promise<ServerHybridIdentity> | null = null;
 
-async function getServerIdentity(): Promise<ServerEcdhIdentity> {
+async function getServerIdentity(): Promise<ServerHybridIdentity> {
   if (!serverIdentityPromise) {
     serverIdentityPromise = (async () => {
-      const kp = (await globalThis.crypto.subtle.generateKey(
-        { name: "ECDH", namedCurve: "P-256" },
-        false, // non-extractable private key
-        ["deriveBits"],
-      )) as CryptoKeyPair;
-      const rawPub = new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", kp.publicKey));
-      const hash = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", buf(rawPub)));
-      const kid = bytesToHex(hash.slice(0, 8));
+      const [ecdhKp, pqKp] = await Promise.all([
+        globalThis.crypto.subtle.generateKey(
+          { name: "ECDH", namedCurve: "P-256" },
+          false, // non-extractable private key
+          ["deriveBits"],
+        ) as Promise<CryptoKeyPair>,
+        Promise.resolve(ml_kem1024.keygen()),
+      ]);
+      const rawEcdhPub = new Uint8Array(
+        await globalThis.crypto.subtle.exportKey("raw", ecdhKp.publicKey),
+      );
+      const idHash = sha3_512(concatBytes(pqKp.publicKey, rawEcdhPub));
+      const kid = bytesToHex(idHash.slice(0, 8));
       return {
         kid,
-        pubB64: bytesToB64(rawPub),
-        privateKey: kp.privateKey,
+        pubB64: bytesToB64(rawEcdhPub),
+        pqPubB64: bytesToB64(pqKp.publicKey),
+        ecdhPrivateKey: ecdhKp.privateKey,
+        pqSecretKey: pqKp.secretKey,
       };
     })();
   }
   return serverIdentityPromise;
 }
 
-export async function getServerTransportPublicKey(): Promise<{ kid: string; pub: string }> {
+export async function getServerTransportPublicKey(): Promise<ServerTransportPublicKeyResponse> {
   const id = await getServerIdentity();
-  return { kid: id.kid, pub: id.pubB64 };
+  return {
+    v: 3,
+    alg: PQ_TRANSPORT_ALGORITHM,
+    kid: id.kid,
+    pub: id.pubB64,
+    pqPub: id.pqPubB64,
+  };
 }
 
 // ============================================================================
-// Client-side cached server public key
+// Client-side cached server hybrid public keys
 // ============================================================================
-interface CachedServerPublicKey {
+export interface CachedServerPublicKey {
   kid: string;
   pubB64: string;
-  publicKey: CryptoKey;
+  ecdhPublicKey: CryptoKey;
+  pqPublicKey: Uint8Array;
 }
 
 let clientCachedServerKey: CachedServerPublicKey | null = null;
 let clientKeyFetchPromise: Promise<CachedServerPublicKey> | null = null;
+
+export async function importServerTransportPublicKey(
+  data: Partial<ServerTransportPublicKeyResponse>,
+): Promise<CachedServerPublicKey> {
+  if (!data?.kid || !data?.pub || !data?.pqPub) {
+    throw new Error("Invalid Post-Quantum Companion key exchange response");
+  }
+  const ecdhPubBytes = b64ToBytes(data.pub);
+  const pqPublicKey = b64ToBytes(data.pqPub);
+  if (pqPublicKey.byteLength !== ML_KEM_1024_PUB_BYTES) {
+    throw new Error("Invalid ML-KEM-1024 server public key size");
+  }
+  const ecdhPublicKey = await globalThis.crypto.subtle.importKey(
+    "raw",
+    buf(ecdhPubBytes),
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    [],
+  );
+  return {
+    kid: data.kid,
+    pubB64: data.pub,
+    ecdhPublicKey,
+    pqPublicKey,
+  };
+}
 
 async function fetchServerPublicKey(forceRefresh = false): Promise<CachedServerPublicKey> {
   if (clientCachedServerKey && !forceRefresh) {
@@ -117,25 +194,10 @@ async function fetchServerPublicKey(forceRefresh = false): Promise<CachedServerP
       cache: "no-store",
     });
     if (!res.ok) {
-      throw new Error("Could not establish secure channel with Companion");
+      throw new Error("Could not establish post-quantum secure channel with Companion");
     }
-    const data = (await res.json()) as { kid?: string; pub?: string };
-    if (!data?.kid || !data?.pub) {
-      throw new Error("Invalid Companion key exchange response");
-    }
-    const pubBytes = b64ToBytes(data.pub);
-    const publicKey = await globalThis.crypto.subtle.importKey(
-      "raw",
-      buf(pubBytes),
-      { name: "ECDH", namedCurve: "P-256" },
-      false,
-      [],
-    );
-    const entry: CachedServerPublicKey = {
-      kid: data.kid,
-      pubB64: data.pub,
-      publicKey,
-    };
+    const data = (await res.json()) as Partial<ServerTransportPublicKeyResponse>;
+    const entry = await importServerTransportPublicKey(data);
     clientCachedServerKey = entry;
     return entry;
   })();
@@ -147,37 +209,42 @@ async function fetchServerPublicKey(forceRefresh = false): Promise<CachedServerP
   }
 }
 
-async function deriveHybridAesGcmKey(
+function computeTranscriptHashHex(pqCtBytes: Uint8Array, epkBytes: Uint8Array): string {
+  const digest = sha3_512(concatBytes(pqCtBytes, epkBytes));
+  return bytesToHex(digest);
+}
+
+async function derivePostQuantumHybridAesGcmKey(
+  pqSharedSecret: Uint8Array,
   ecdhSharedBits: ArrayBuffer,
   accessToken: string,
   saltB64: string,
   kid: string,
-  epkB64: string,
+  transcriptHashHex: string,
   ts: number,
 ): Promise<CryptoKey> {
-  const tokenHash = new Uint8Array(
-    await globalThis.crypto.subtle.digest("SHA-256", buf(enc.encode(accessToken.trim()))),
-  );
-  const sharedBytes = new Uint8Array(ecdhSharedBits);
-  const ikm = new Uint8Array(sharedBytes.length + tokenHash.length);
-  ikm.set(sharedBytes, 0);
-  ikm.set(tokenHash, sharedBytes.length);
+  const tokenHash = sha3_512(enc.encode(accessToken.trim()));
+  const ecdhBytes = new Uint8Array(ecdhSharedBits);
+  const ikm = concatBytes(pqSharedSecret, ecdhBytes, tokenHash);
 
-  const keyMaterial = await globalThis.crypto.subtle.importKey("raw", buf(ikm), "HKDF", false, [
-    "deriveKey",
-  ]);
-  // Zero out temporary IKM array
-  ikm.fill(0);
-  sharedBytes.fill(0);
-  tokenHash.fill(0);
+  let keyMaterial: CryptoKey;
+  try {
+    keyMaterial = await globalThis.crypto.subtle.importKey("raw", buf(ikm), "HKDF", false, [
+      "deriveKey",
+    ]);
+  } finally {
+    ikm.fill(0);
+    ecdhBytes.fill(0);
+    tokenHash.fill(0);
+  }
 
   const saltBytes = b64ToBytes(saltB64);
-  const infoBytes = enc.encode(`papervault-ecdh-v2:${kid}:${epkB64}:${ts}`);
+  const infoBytes = enc.encode(`papervault-pq-hybrid-v3:${kid}:${transcriptHashHex}:${ts}`);
 
   return globalThis.crypto.subtle.deriveKey(
     {
       name: "HKDF",
-      hash: "SHA-256",
+      hash: "SHA-512",
       salt: buf(saltBytes),
       info: buf(infoBytes),
     },
@@ -188,17 +255,20 @@ async function deriveHybridAesGcmKey(
   );
 }
 
-export async function encryptCompanionRequest(
+export async function encryptCompanionRequestWithServerKey(
+  serverKey: CachedServerPublicKey,
   accessToken: string,
   payload: unknown,
-  forceRefreshServerKey = false,
 ): Promise<{ envelope: EncryptedCompanionEnvelope; transportKey: CryptoKey }> {
-  const serverKey = await fetchServerPublicKey(forceRefreshServerKey);
+  // 1. Post-Quantum ML-KEM-1024 encapsulation (NIST Level 5)
+  const { cipherText: pqCtBytes, sharedSecret: pqSharedSecret } = ml_kem1024.encapsulate(
+    serverKey.pqPublicKey,
+  );
 
-  // Ephemeral P-256 keypair generated per request for forward secrecy
+  // 2. Ephemeral ECDH P-256 keypair generated per request for hybrid forward secrecy
   const ephemeralKp = (await globalThis.crypto.subtle.generateKey(
     { name: "ECDH", namedCurve: "P-256" },
-    false, // non-extractable ephemeral private key
+    false,
     ["deriveBits"],
   )) as CryptoKeyPair;
 
@@ -206,28 +276,36 @@ export async function encryptCompanionRequest(
     await globalThis.crypto.subtle.exportKey("raw", ephemeralKp.publicKey),
   );
   const epk = bytesToB64(epkBytes);
+  const pqCt = bytesToB64(pqCtBytes);
 
-  const sharedBits = await globalThis.crypto.subtle.deriveBits(
-    { name: "ECDH", public: serverKey.publicKey },
+  const ecdhSharedBits = await globalThis.crypto.subtle.deriveBits(
+    { name: "ECDH", public: serverKey.ecdhPublicKey },
     ephemeralKp.privateKey,
     256,
   );
 
   const ts = Date.now();
-  const salt = bytesToB64(randomBytes(16));
+  const salt = bytesToB64(randomBytes(32));
   const ivBytes = randomBytes(12);
   const iv = bytesToB64(ivBytes);
+  const transcriptHashHex = computeTranscriptHashHex(pqCtBytes, epkBytes);
 
-  const transportKey = await deriveHybridAesGcmKey(
-    sharedBits,
-    accessToken,
-    salt,
-    serverKey.kid,
-    epk,
-    ts,
-  );
+  let transportKey: CryptoKey;
+  try {
+    transportKey = await derivePostQuantumHybridAesGcmKey(
+      pqSharedSecret,
+      ecdhSharedBits,
+      accessToken,
+      salt,
+      serverKey.kid,
+      transcriptHashHex,
+      ts,
+    );
+  } finally {
+    pqSharedSecret.fill(0);
+  }
 
-  const aad = enc.encode(`req:v2:${serverKey.kid}:${epk}:${ts}:${salt}`);
+  const aad = enc.encode(`req:v3:${serverKey.kid}:${transcriptHashHex}:${ts}:${salt}`);
   const plainBytes = enc.encode(JSON.stringify(payload));
 
   const ctBuf = await globalThis.crypto.subtle.encrypt(
@@ -243,9 +321,10 @@ export async function encryptCompanionRequest(
 
   return {
     envelope: {
-      v: 2,
+      v: 3,
       kid: serverKey.kid,
       epk,
+      pqCt,
       ts,
       salt,
       iv,
@@ -253,6 +332,15 @@ export async function encryptCompanionRequest(
     },
     transportKey,
   };
+}
+
+export async function encryptCompanionRequest(
+  accessToken: string,
+  payload: unknown,
+  forceRefreshServerKey = false,
+): Promise<{ envelope: EncryptedCompanionEnvelope; transportKey: CryptoKey }> {
+  const serverKey = await fetchServerPublicKey(forceRefreshServerKey);
+  return encryptCompanionRequestWithServerKey(serverKey, accessToken, payload);
 }
 
 export async function postEncryptedCompanionRequest(
@@ -274,7 +362,7 @@ export async function postEncryptedCompanionRequest(
     body: JSON.stringify(attempt.envelope),
   });
 
-  // If the server rotated its ephemeral keypair, refresh once and retry transparently
+  // If the server rotated its ephemeral PQ+ECDH keypair, refresh once and retry transparently
   if (response.status === 409 && response.headers.get("x-companion-key-mismatch") === "1") {
     attempt = await encryptCompanionRequest(accessToken, payload, true);
     response = await fetch(url, {
@@ -296,7 +384,7 @@ export async function postEncryptedCompanionRequest(
 
 export class CompanionKeyMismatchError extends Error {
   constructor() {
-    super("Server transport key rotated");
+    super("Server post-quantum transport key rotated");
     this.name = "CompanionKeyMismatchError";
   }
 }
@@ -305,6 +393,9 @@ export async function decryptCompanionRequest(
   accessToken: string,
   envelope: EncryptedCompanionEnvelope,
 ): Promise<{ payload: unknown; transportKey: CryptoKey; ts: number }> {
+  if (envelope.v !== 3) {
+    throw new Error("Post-quantum transport protocol v3 is required");
+  }
   const now = Date.now();
   if (
     typeof envelope.ts !== "number" ||
@@ -319,6 +410,15 @@ export async function decryptCompanionRequest(
     throw new CompanionKeyMismatchError();
   }
 
+  const pqCtBytes = b64ToBytes(envelope.pqCt);
+  if (pqCtBytes.byteLength !== ML_KEM_1024_CT_BYTES) {
+    throw new Error("Invalid ML-KEM-1024 transport ciphertext length");
+  }
+
+  // 1. Decapsulate ML-KEM-1024 shared secret
+  const pqSharedSecret = ml_kem1024.decapsulate(pqCtBytes, serverIdentity.pqSecretKey);
+
+  // 2. Compute ephemeral ECDH P-256 shared secret
   const epkBytes = b64ToBytes(envelope.epk);
   const clientPublicKey = await globalThis.crypto.subtle.importKey(
     "raw",
@@ -328,24 +428,34 @@ export async function decryptCompanionRequest(
     [],
   );
 
-  const sharedBits = await globalThis.crypto.subtle.deriveBits(
+  const ecdhSharedBits = await globalThis.crypto.subtle.deriveBits(
     { name: "ECDH", public: clientPublicKey },
-    serverIdentity.privateKey,
+    serverIdentity.ecdhPrivateKey,
     256,
   );
 
-  const transportKey = await deriveHybridAesGcmKey(
-    sharedBits,
-    accessToken,
-    envelope.salt,
-    envelope.kid,
-    envelope.epk,
-    envelope.ts,
-  );
+  const transcriptHashHex = computeTranscriptHashHex(pqCtBytes, epkBytes);
+
+  let transportKey: CryptoKey;
+  try {
+    transportKey = await derivePostQuantumHybridAesGcmKey(
+      pqSharedSecret,
+      ecdhSharedBits,
+      accessToken,
+      envelope.salt,
+      envelope.kid,
+      transcriptHashHex,
+      envelope.ts,
+    );
+  } finally {
+    pqSharedSecret.fill(0);
+  }
 
   const ivBytes = b64ToBytes(envelope.iv);
   const ctBytes = b64ToBytes(envelope.ct);
-  const aad = enc.encode(`req:v2:${envelope.kid}:${envelope.epk}:${envelope.ts}:${envelope.salt}`);
+  const aad = enc.encode(
+    `req:v3:${envelope.kid}:${transcriptHashHex}:${envelope.ts}:${envelope.salt}`,
+  );
 
   const plainBuf = await globalThis.crypto.subtle.decrypt(
     {
@@ -373,7 +483,7 @@ export async function encryptStreamChunk(
   textChunk: string,
 ): Promise<string> {
   const ivBytes = randomBytes(12);
-  const aad = enc.encode(`res:v2:${ts}:${seq}`);
+  const aad = enc.encode(`res:v3:${ts}:${seq}`);
   const ctBuf = await globalThis.crypto.subtle.encrypt(
     {
       name: "AES-GCM",
@@ -403,7 +513,7 @@ export async function decryptStreamChunk(
   }
   const ivBytes = b64ToBytes(parts[1]);
   const ctBytes = b64ToBytes(parts[2]);
-  const aad = enc.encode(`res:v2:${ts}:${seq}`);
+  const aad = enc.encode(`res:v3:${ts}:${seq}`);
 
   const plainBuf = await globalThis.crypto.subtle.decrypt(
     {

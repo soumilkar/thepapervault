@@ -3,9 +3,9 @@ import {
   deriveDataKey,
   deriveVerifier,
   encryptText,
-  randomBytes,
+  generatePqSalt,
   timingSafeEqualStr,
-  toB64,
+  zeroizeVaultKey,
 } from "@/lib/crypto";
 import { supabase } from "@/integrations/supabase/client";
 import { getFreshAccessToken } from "@/lib/offline-supabase";
@@ -254,7 +254,7 @@ export async function buildSecurityQuestionsRecord(params: {
 
   const storedQuestions: StoredQuestionEntry[] = await Promise.all(
     params.selectedQuestions.map(async (q, idx) => {
-      const salt = toB64(randomBytes(16));
+      const salt = generatePqSalt();
       const verifier = await deriveVerifier(`${q.id}:${normalizedAnswers[idx]}`, salt);
       return {
         id: q.id,
@@ -265,10 +265,10 @@ export async function buildSecurityQuestionsRecord(params: {
     }),
   );
 
-  const combinedSalt = toB64(randomBytes(16));
-  let verifierSalt = toB64(randomBytes(16));
+  const combinedSalt = generatePqSalt();
+  let verifierSalt = generatePqSalt();
   while (verifierSalt === combinedSalt) {
-    verifierSalt = toB64(randomBytes(16));
+    verifierSalt = generatePqSalt();
   }
 
   const combinedSecret = buildCombinedAnswerSecret(
@@ -280,13 +280,17 @@ export async function buildSecurityQuestionsRecord(params: {
   let questionsRecoveryEnvelope: QuestionsRecoveryEnvelope | null = null;
   if (params.vaultPassphrase && params.vaultPassphrase.length >= 8) {
     const wrappingKey = await deriveDataKey(combinedSecret, combinedSalt);
-    const { ct, iv } = await encryptText(wrappingKey, params.vaultPassphrase);
-    questionsRecoveryEnvelope = {
-      salt: combinedSalt,
-      iv,
-      ct,
-      updated_at: new Date().toISOString(),
-    };
+    try {
+      const { ct, iv } = await encryptText(wrappingKey, params.vaultPassphrase);
+      questionsRecoveryEnvelope = {
+        salt: combinedSalt,
+        iv,
+        ct,
+        updated_at: new Date().toISOString(),
+      };
+    } finally {
+      zeroizeVaultKey(wrappingKey);
+    }
   }
 
   const now = Date.now();
@@ -372,7 +376,11 @@ export async function unwrapPassphraseWithSecurityAnswers(
   combinedSecret: string,
 ): Promise<string> {
   const wrappingKey = await deriveDataKey(combinedSecret, envelope.salt);
-  return decryptText(wrappingKey, envelope.ct, envelope.iv);
+  try {
+    return await decryptText(wrappingKey, envelope.ct, envelope.iv);
+  } finally {
+    zeroizeVaultKey(wrappingKey);
+  }
 }
 
 export function getCachedSecurityQuestions(userId: string): SecurityQuestionsRecord | null {

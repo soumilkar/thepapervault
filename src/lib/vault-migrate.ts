@@ -1,12 +1,19 @@
-// One-time background maintenance: encrypt any pre-existing plaintext rows/metadata across all private tables
+// One-time background maintenance: upgrade any pre-existing plaintext or legacy v1 AES-only
+// rows/metadata across all private tables to Post-Quantum ML-KEM-1024 + SHAKE256 + AES-256-GCM
 // and prune unallocated / excess chat sessions belonging to the current user.
 import { supabase } from "@/integrations/supabase/client";
 import {
+  decryptBytes,
+  decryptField,
   decryptText,
   encryptBlob,
   encryptField,
+  encryptRawBytes,
   encryptText,
   isEncryptedField,
+  isPqEncryptedBytes,
+  isPqEncryptedField,
+  isPqEncryptedText,
 } from "@/lib/crypto";
 
 let migrationRunning = false;
@@ -18,7 +25,7 @@ function countWords(s: string) {
 export async function runVaultMigration(userId: string, key: CryptoKey) {
   if (!key || migrationRunning || typeof window === "undefined") return;
 
-  const storageFlag = `papervault:migrated:v2:${userId}`;
+  const storageFlag = `papervault:migrated:pq2:${userId}`;
   try {
     if (
       window.localStorage.getItem(storageFlag) === "1" ||
@@ -102,7 +109,23 @@ async function migrateDiary(userId: string, key: CryptoKey) {
         row.mood !== null ||
         (row.word_count !== null && row.word_count !== 0) ||
         row.music_preview_url !== null;
-      if (!hasPlainCols) return;
+      const needsPqUpgrade = Boolean(row.iv && row.content && !isPqEncryptedText(row.content));
+      if (!hasPlainCols && !needsPqUpgrade) return;
+
+      if (!hasPlainCols && needsPqUpgrade && row.iv) {
+        try {
+          const plain = await decryptText(key, row.content, row.iv);
+          const { ct, iv } = await encryptText(key, plain);
+          await supabase
+            .from("diary_entries")
+            .update({ content: ct, iv })
+            .eq("id", row.id)
+            .eq("user_id", userId);
+        } catch {
+          // skip unreadable row
+        }
+        return;
+      }
 
       let t = row.title ?? "";
       let c = row.content;
@@ -125,11 +148,38 @@ async function migrateDiary(userId: string, key: CryptoKey) {
             c?: string;
             m?: string;
             mu?: typeof mu;
+            vn?: unknown;
           };
           t = obj.t ?? t;
           c = obj.c ?? c;
           m = obj.m ?? m;
           if (obj.mu) mu = obj.mu;
+          const payload = JSON.stringify({
+            ...obj,
+            t,
+            c,
+            m,
+            wc: countWords(c),
+            mu,
+          });
+          const { ct, iv } = await encryptText(key, payload);
+          await supabase
+            .from("diary_entries")
+            .update({
+              title: null,
+              content: ct,
+              mood: null,
+              iv,
+              word_count: 0,
+              music_track_id: null,
+              music_track_name: null,
+              music_artist: null,
+              music_preview_url: null,
+              music_artwork_url: null,
+            })
+            .eq("id", row.id)
+            .eq("user_id", userId);
+          return;
         } catch {
           return;
         }
@@ -172,9 +222,16 @@ async function migrateFolders(
   const rows = data ?? [];
   await Promise.all(
     rows.map(async (f) => {
-      if (!f.name || isEncryptedField(f.name)) return;
-      const encName = await encryptField(key, f.name);
-      await supabase.from(table).update({ name: encName }).eq("id", f.id).eq("user_id", userId);
+      if (!f.name || isPqEncryptedField(f.name)) return;
+      try {
+        const plaintext = isEncryptedField(f.name)
+          ? (await decryptField(key, f.name)).plaintext
+          : f.name;
+        const encName = await encryptField(key, plaintext);
+        await supabase.from(table).update({ name: encName }).eq("id", f.id).eq("user_id", userId);
+      } catch {
+        // skip
+      }
     }),
   );
 }
@@ -195,6 +252,18 @@ async function migrateNotes(userId: string, key: CryptoKey) {
           .update({ content: ct, iv, title: null, tags: null })
           .eq("id", r.id)
           .eq("user_id", userId);
+      } else if (!isPqEncryptedText(r.content)) {
+        try {
+          const plain = await decryptText(key, r.content, r.iv);
+          const { ct, iv } = await encryptText(key, plain);
+          await supabase
+            .from("notes")
+            .update({ content: ct, iv, title: null, tags: null })
+            .eq("id", r.id)
+            .eq("user_id", userId);
+        } catch {
+          // skip
+        }
       } else if (r.title !== null || r.tags !== null) {
         await supabase
           .from("notes")
@@ -210,8 +279,7 @@ async function migrateGallery(userId: string, key: CryptoKey) {
   const { data } = await supabase
     .from("gallery_images")
     .select("id,storage_path,caption,iv,caption_iv,mime")
-    .eq("user_id", userId)
-    .or("iv.is.null,and(caption.not.is.null,caption_iv.is.null)");
+    .eq("user_id", userId);
   const rows = (data ?? []) as GalleryRow[];
   for (const row of rows) {
     const updates: Record<string, unknown> = {};
@@ -235,12 +303,50 @@ async function migrateGallery(userId: string, key: CryptoKey) {
           updates.mime = mime;
         }
       }
+    } else if (row.storage_path) {
+      try {
+        const { data: signed } = await supabase.storage
+          .from("gallery")
+          .createSignedUrl(row.storage_path, 60 * 10);
+        if (signed?.signedUrl) {
+          const res = await fetch(signed.signedUrl);
+          if (res.ok) {
+            const buf = await res.arrayBuffer();
+            if (!isPqEncryptedBytes(buf)) {
+              const plainBuf = await decryptBytes(key, buf, row.iv);
+              const { blob: encBlob, iv } = await encryptRawBytes(key, plainBuf);
+              const { error: upErr } = await supabase.storage
+                .from("gallery")
+                .upload(row.storage_path, encBlob, {
+                  contentType: "application/octet-stream",
+                  upsert: true,
+                });
+              if (!upErr) {
+                updates.iv = iv;
+              }
+            }
+          }
+        }
+      } catch {
+        // skip
+      }
     }
+
     if (row.caption && !row.caption_iv) {
       const { ct, iv } = await encryptText(key, row.caption);
       updates.caption = ct;
       updates.caption_iv = iv;
+    } else if (row.caption && row.caption_iv && !isPqEncryptedText(row.caption)) {
+      try {
+        const plainCap = await decryptText(key, row.caption, row.caption_iv);
+        const { ct, iv } = await encryptText(key, plainCap);
+        updates.caption = ct;
+        updates.caption_iv = iv;
+      } catch {
+        // skip
+      }
     }
+
     if (Object.keys(updates).length) {
       await supabase.from("gallery_images").update(updates).eq("id", row.id).eq("user_id", userId);
     }
@@ -271,6 +377,18 @@ async function migrateChatSessions(userId: string, key: CryptoKey) {
           .update({ title: enc.ct, title_iv: enc.iv })
           .eq("id", s.id)
           .eq("user_id", userId);
+      } else if (s.title_iv && s.title && !isPqEncryptedText(s.title)) {
+        try {
+          const plain = await decryptText(key, s.title, s.title_iv);
+          const enc = await encryptText(key, plain);
+          await supabase
+            .from("chat_sessions")
+            .update({ title: enc.ct, title_iv: enc.iv })
+            .eq("id", s.id)
+            .eq("user_id", userId);
+        } catch {
+          // skip
+        }
       }
     }),
   );
@@ -280,18 +398,30 @@ async function migrateChatMessages(userId: string, key: CryptoKey) {
   const { data } = await supabase
     .from("chat_messages")
     .select("id,content,iv")
-    .eq("user_id", userId)
-    .is("iv", null);
+    .eq("user_id", userId);
   const rows = data ?? [];
   await Promise.all(
     rows.map(async (m) => {
-      if (m.iv) return;
-      const enc = await encryptText(key, m.content);
-      await supabase
-        .from("chat_messages")
-        .update({ content: enc.ct, iv: enc.iv })
-        .eq("id", m.id)
-        .eq("user_id", userId);
+      if (!m.iv) {
+        const enc = await encryptText(key, m.content);
+        await supabase
+          .from("chat_messages")
+          .update({ content: enc.ct, iv: enc.iv })
+          .eq("id", m.id)
+          .eq("user_id", userId);
+      } else if (m.content && !isPqEncryptedText(m.content)) {
+        try {
+          const plain = await decryptText(key, m.content, m.iv);
+          const enc = await encryptText(key, plain);
+          await supabase
+            .from("chat_messages")
+            .update({ content: enc.ct, iv: enc.iv })
+            .eq("id", m.id)
+            .eq("user_id", userId);
+        } catch {
+          // skip
+        }
+      }
     }),
   );
 }

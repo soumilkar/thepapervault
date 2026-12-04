@@ -80,9 +80,11 @@ function PrivacyPage() {
           <section className="mt-8 space-y-4 text-foreground/90">
             <h2 className="font-serif text-2xl text-primary">4. Data Storage and Security</h2>
             <p>
-              Your data is stored securely with industry-standard protections. However, no online
-              service is completely secure. Please use a strong password and keep your login
-              credentials safe.
+              Your private vault data is protected on-device with Post-Quantum End-to-End Encryption
+              (NIST FIPS 203 ML-KEM-1024, SHAKE256, and AES-256-GCM), and Companion &amp; OCR
+              channels use Hybrid ML-KEM-1024 + ECDH P-256 transport encryption. However, no online
+              service is completely secure. Please use a strong passphrase and keep your login
+              credentials and recovery key safe.
             </p>
           </section>
 

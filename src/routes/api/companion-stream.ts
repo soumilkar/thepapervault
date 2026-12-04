@@ -33,11 +33,12 @@ const InputSchema = z.object({
 });
 
 const EnvelopeSchema = z.object({
-  v: z.literal(2),
+  v: z.literal(3),
   kid: z.string().min(8).max(64),
   epk: z.string().min(40).max(200),
+  pqCt: z.string().min(2000).max(2400),
   ts: z.number(),
-  salt: z.string().min(8).max(128),
+  salt: z.string().min(16).max(128),
   iv: z.string().min(8).max(64),
   ct: z.string().min(16).max(600_000),
 });
@@ -435,7 +436,7 @@ export const Route = createFileRoute("/api/companion-stream")({
             });
           }
 
-          const nonceKey = `${auth.userId}:${env.epk}:${env.salt}:${env.iv}`;
+          const nonceKey = `${auth.userId}:${env.kid}:${env.salt}:${env.iv}`;
           if (!checkAndRecordReplayNonce(nonceKey)) {
             return new Response("Replay request rejected", {
               status: 400,
