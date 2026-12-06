@@ -33,6 +33,15 @@ import {
   saveVaultLockoutState,
   toClientLockoutStatus,
 } from "@/lib/vault-lockout-server";
+import {
+  authenticateApiRequest,
+  isCrossSiteApiRequest,
+  revokeAllUserSessions,
+  revokeSessionKey,
+  revokeTokenHash,
+  type ParsedJwtClaims,
+  type VerifiedSessionContext,
+} from "@/lib/session-security";
 
 function getSupabaseUrl(request: Request): string {
   return (
@@ -109,7 +118,7 @@ function getUserScopedClient(request: Request, bearerToken: string) {
 }
 
 const MAX_VERIFIED_TOKENS = 500;
-const verifiedTokenCache = new Map<string, { user: User; expiresAt: number }>();
+const verifiedUserProfileCache = new Map<string, { user: User; expiresAt: number }>();
 
 const USER_COUNT_CACHE_TTL_MS = 30_000;
 let cachedUserCount: { count: number; fetchedAt: number } | null = null;
@@ -137,16 +146,16 @@ function isUpstreamNetworkError(err: unknown): boolean {
 const SUPABASE_UNREACHABLE_MESSAGE =
   "Unable to reach the authentication server. Your Supabase project may be paused or offline — please restore it in your Supabase dashboard.";
 
-function cacheVerifiedUser(token: string, user: User, expiresAt: number) {
-  if (verifiedTokenCache.size >= MAX_VERIFIED_TOKENS) {
+function cacheVerifiedUser(tokenHash: string, user: User, expiresAt: number) {
+  if (verifiedUserProfileCache.size >= MAX_VERIFIED_TOKENS) {
     const now = Date.now();
-    for (const [key, val] of verifiedTokenCache) {
-      if (val.expiresAt <= now || verifiedTokenCache.size >= MAX_VERIFIED_TOKENS) {
-        verifiedTokenCache.delete(key);
+    for (const [key, val] of verifiedUserProfileCache) {
+      if (val.expiresAt <= now || verifiedUserProfileCache.size >= MAX_VERIFIED_TOKENS) {
+        verifiedUserProfileCache.delete(key);
       }
     }
   }
-  verifiedTokenCache.set(token, { user, expiresAt });
+  verifiedUserProfileCache.set(tokenHash, { user, expiresAt });
 }
 
 const DANGEROUS_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -420,6 +429,18 @@ async function updateLiveSupabaseAuthUserMetadata(
   }
 }
 
+function isBlockedInternalStoragePath(path: string): boolean {
+  return (
+    !path ||
+    path.startsWith("_") ||
+    path.includes("security-questions.bin") ||
+    path.includes("_security_questions") ||
+    path.includes("_vault_lockout") ||
+    path.includes("vault-lockout") ||
+    path.includes("_security_panel_challenge")
+  );
+}
+
 function isAllowedStoragePath(
   user: User,
   bucket: string,
@@ -427,18 +448,7 @@ function isAllowedStoragePath(
   isRead = false,
 ): boolean {
   const path = normalizeStoragePath(rawPath);
-  if (!path) return false;
-
-  // Hard block internal system prefixes and raw security-questions / vault-lockout records from generic file access
-  if (
-    path.startsWith("_") ||
-    path.includes("security-questions.bin") ||
-    path.includes("_security_questions") ||
-    path.includes("_vault_lockout") ||
-    path.includes("vault-lockout")
-  ) {
-    return false;
-  }
+  if (!path || isBlockedInternalStoragePath(path)) return false;
 
   const userPrefix = `${user.id}/`;
 
@@ -469,25 +479,46 @@ function extractBearerToken(request: Request): string {
   return authorization.slice("Bearer ".length).trim();
 }
 
-async function authenticateUser(request: Request, adminClient: ReturnType<typeof getAdminClient>) {
-  const token = extractBearerToken(request);
-  if (!token) return null;
+type StorageAuthResult =
+  | { ok: true; user: User; session: VerifiedSessionContext }
+  | { ok: false; status: 401 | 403; error: string; code: string };
+
+async function authenticateStorageRequest(
+  request: Request,
+  adminClient: ReturnType<typeof getAdminClient>,
+): Promise<StorageAuthResult> {
+  const supabaseUrl = getSupabaseUrl(request);
+  const anonKey = getSupabaseAnonOrServiceKey(request);
+  const guard = await authenticateApiRequest(request, { url: supabaseUrl, anonKey });
+  if (!guard.ok) {
+    return {
+      ok: false,
+      status: guard.status,
+      error: guard.error,
+      code: guard.code,
+    };
+  }
 
   const now = Date.now();
-  const cached = verifiedTokenCache.get(token);
+  const cached = verifiedUserProfileCache.get(guard.session.tokenHash);
   if (cached && cached.expiresAt > now) {
-    return cached.user;
+    return { ok: true, user: cached.user, session: guard.session };
   }
 
   try {
-    const { data, error } = await adminClient.auth.getUser(token);
+    const { data, error } = await adminClient.auth.getUser(guard.session.token);
     if (error || !data?.user?.id) {
-      return null;
+      return { ok: false, status: 401, error: "Unauthorized", code: "UNAUTHORIZED" };
     }
-    cacheVerifiedUser(token, data.user, now + 5 * 60 * 1000);
-    return data.user;
+    const jwtExpMs =
+      typeof guard.session.claims.exp === "number" ? guard.session.claims.exp * 1000 : now + 60_000;
+    const cacheExp = Math.min(now + 60_000, jwtExpMs);
+    if (cacheExp > now) {
+      cacheVerifiedUser(guard.session.tokenHash, data.user, cacheExp);
+    }
+    return { ok: true, user: data.user, session: guard.session };
   } catch {
-    return null;
+    return { ok: false, status: 401, error: "Unauthorized", code: "UNAUTHORIZED" };
   }
 }
 
@@ -928,7 +959,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
           const exp = url.searchParams.get("exp") || "";
           const sig = url.searchParams.get("sig") || "";
 
-          if (!ALLOWED_BUCKETS.has(bucket) || !safePath) {
+          if (!ALLOWED_BUCKETS.has(bucket) || !safePath || isBlockedInternalStoragePath(safePath)) {
             return new Response(JSON.stringify({ error: "Invalid bucket or path" }), {
               status: 400,
               headers: JSON_SECURITY_HEADERS,
@@ -943,9 +974,20 @@ export const Route = createFileRoute("/api/storage-proxy")({
             authorized = await verifySignedProxyDownloadUrl(request, bucket, safePath, exp, sig);
           }
           if (!authorized) {
-            const user = await authenticateUser(request, adminClient);
-            if (user && isAllowedStoragePath(user, bucket, safePath, true)) {
+            const authResult = await authenticateStorageRequest(request, adminClient);
+            if (authResult.ok && isAllowedStoragePath(authResult.user, bucket, safePath, true)) {
               authorized = true;
+            } else if (!authResult.ok && authResult.code === "SESSION_HIJACK_DETECTED") {
+              return new Response(
+                JSON.stringify({ error: authResult.error, code: authResult.code }),
+                {
+                  status: authResult.status,
+                  headers: {
+                    ...JSON_SECURITY_HEADERS,
+                    "X-PV-Session-Error": authResult.code,
+                  },
+                },
+              );
             }
           }
 
@@ -1037,6 +1079,22 @@ export const Route = createFileRoute("/api/storage-proxy")({
           const path = url.searchParams.get("path") || "";
 
           const b2Config = await resolveB2Config(request);
+          if (isCrossSiteApiRequest(request)) {
+            return new Response(
+              JSON.stringify({
+                error: "Cross-site API request blocked",
+                code: "CROSS_SITE_BLOCKED",
+              }),
+              {
+                status: 403,
+                headers: {
+                  ...JSON_SECURITY_HEADERS,
+                  "X-PV-Session-Error": "CROSS_SITE_BLOCKED",
+                },
+              },
+            );
+          }
+
           const bearerToken = extractBearerToken(request);
           const adminClient = getAdminClient(request, bearerToken);
 
@@ -1717,12 +1775,48 @@ export const Route = createFileRoute("/api/storage-proxy")({
             );
           }
 
-          const user = await authenticateUser(request, adminClient);
-          if (!user) {
+          const authResult = await authenticateStorageRequest(request, adminClient);
+          if (!authResult.ok) {
             return new Response(
-              JSON.stringify({ error: "Unauthorized: valid session token required" }),
-              { status: 401, headers: JSON_SECURITY_HEADERS },
+              JSON.stringify({
+                error: authResult.error || "Unauthorized: valid session token required",
+                code: authResult.code,
+              }),
+              {
+                status: authResult.status,
+                headers: {
+                  ...JSON_SECURITY_HEADERS,
+                  "X-PV-Session-Error": authResult.code,
+                },
+              },
             );
+          }
+          const user = authResult.user;
+          const authSession = authResult.session;
+
+          if (action === "session-revoke") {
+            let scope: "current" | "all" = "current";
+            try {
+              const parsed = (await request.json()) as { scope?: string };
+              if (parsed?.scope === "all") scope = "all";
+            } catch {
+              // default to current session
+            }
+            if (scope === "all") {
+              revokeAllUserSessions(user.id);
+              for (const [k, v] of verifiedUserProfileCache) {
+                if (v.user.id === user.id) verifiedUserProfileCache.delete(k);
+              }
+            } else {
+              revokeTokenHash(authSession.tokenHash);
+              revokeSessionKey(authSession.sessionKey);
+              verifiedUserProfileCache.delete(authSession.tokenHash);
+            }
+            securityPanelChallenges.delete(user.id);
+            return new Response(JSON.stringify({ ok: true, revoked: scope }), {
+              status: 200,
+              headers: JSON_SECURITY_HEADERS,
+            });
           }
 
           if (!checkStorageRateLimit(user.id)) {
@@ -2012,6 +2106,15 @@ export const Route = createFileRoute("/api/storage-proxy")({
                     // ignore
                   }
                 }
+              }
+              if (!storedVerifier && state.escalationStage > 0) {
+                return new Response(
+                  JSON.stringify({ error: "Unable to verify vault unlock credentials" }),
+                  {
+                    status: 403,
+                    headers: JSON_SECURITY_HEADERS,
+                  },
+                );
               }
               if (
                 storedVerifier &&
@@ -2319,14 +2422,105 @@ export const Route = createFileRoute("/api/storage-proxy")({
             });
           }
 
+          const verifyFreshEmailLinkProof = async (
+            challenge: SecurityPanelChallenge | null,
+            claims: ParsedJwtClaims,
+            nowMs: number,
+          ): Promise<{ verified: boolean; liveSignInStr?: string; liveUpdatedAt?: string }> => {
+            // 1. Check live Supabase JWT `amr` claim for a fresh email OTP / magiclink / recovery sign-in
+            if (Array.isArray(claims.amr)) {
+              for (const entry of claims.amr) {
+                const method = typeof entry?.method === "string" ? entry.method.toLowerCase() : "";
+                const tsMs = typeof entry?.timestamp === "number" ? entry.timestamp * 1000 : 0;
+                if (
+                  (method === "otp" || method === "magiclink" || method === "recovery") &&
+                  tsMs > 0 &&
+                  nowMs - tsMs < 15 * 60_000 &&
+                  (!challenge || tsMs >= challenge.startedAt - 60_000)
+                ) {
+                  return { verified: true };
+                }
+              }
+            }
+
+            // 2. Fallback: verify live Supabase auth user record shows a fresh email-link sign-in
+            const liveUser = await fetchLiveSupabaseAuthUser(request, bearerToken);
+            if (!liveUser) return { verified: false };
+
+            const liveSignInStr = liveUser.last_sign_in_at || "";
+            const liveSignInMs = Date.parse(liveSignInStr) || 0;
+            const confirmSentMs = Date.parse(liveUser.confirmation_sent_at || "") || 0;
+            const recoverySentMs = Date.parse(liveUser.recovery_sent_at || "") || 0;
+            const latestEmailSentMs = Math.max(confirmSentMs, recoverySentMs);
+
+            if (challenge && nowMs - challenge.startedAt < 30 * 60_000) {
+              if (
+                liveSignInStr &&
+                liveSignInStr !== challenge.baselineLastSignInAt &&
+                liveSignInMs >= challenge.startedAt - 60_000
+              ) {
+                return {
+                  verified: true,
+                  liveSignInStr,
+                  liveUpdatedAt: liveUser.updated_at || "",
+                };
+              }
+            }
+
+            if (
+              latestEmailSentMs > 0 &&
+              nowMs - latestEmailSentMs < 20 * 60_000 &&
+              liveSignInMs >= latestEmailSentMs - 1000
+            ) {
+              return {
+                verified: true,
+                liveSignInStr,
+                liveUpdatedAt: liveUser.updated_at || "",
+              };
+            }
+
+            return { verified: false };
+          };
+
           if (action === "security-panel-challenge-complete") {
             const nowMs = Date.now();
-            const existing = securityPanelChallenges.get(user.id);
+            let existing = securityPanelChallenges.get(user.id) || null;
+            if (!existing && b2Config) {
+              const stored = await readSecurityQuestionsBlob(
+                `_security_panel_challenge/${user.id}.bin`,
+              );
+              if (stored && typeof stored.userId === "string" && stored.userId === user.id) {
+                existing = {
+                  userId: user.id,
+                  startedAt: Number(stored.startedAt) || 0,
+                  baselineLastSignInAt: String(stored.baselineLastSignInAt || ""),
+                  baselineUpdatedAt: String(stored.baselineUpdatedAt || ""),
+                  verifiedAt: Number(stored.verifiedAt) || 0,
+                };
+              }
+            }
+
+            const proof = await verifyFreshEmailLinkProof(existing, authSession.claims, nowMs);
+            if (!proof.verified) {
+              return new Response(
+                JSON.stringify({
+                  verified: false,
+                  error: "Fresh email confirmation link verification is required.",
+                }),
+                {
+                  status: 403,
+                  headers: JSON_SECURITY_HEADERS,
+                },
+              );
+            }
+
             const updated: SecurityPanelChallenge = {
               userId: user.id,
               startedAt: existing?.startedAt || nowMs,
-              baselineLastSignInAt: existing?.baselineLastSignInAt || user.last_sign_in_at || "",
-              baselineUpdatedAt: existing?.baselineUpdatedAt || user.updated_at || "",
+              baselineLastSignInAt:
+                proof.liveSignInStr || existing?.baselineLastSignInAt || user.last_sign_in_at || "",
+              baselineUpdatedAt:
+                proof.liveUpdatedAt || existing?.baselineUpdatedAt || user.updated_at || "",
               verifiedAt: nowMs,
             };
             securityPanelChallenges.set(user.id, updated);
@@ -2372,56 +2566,31 @@ export const Route = createFileRoute("/api/storage-proxy")({
               });
             }
 
-            const liveUser = await fetchLiveSupabaseAuthUser(request, bearerToken);
-            if (liveUser) {
-              const liveSignInStr = liveUser.last_sign_in_at || "";
-              const liveSignInMs = Date.parse(liveSignInStr) || 0;
-              const confirmSentMs = Date.parse(liveUser.confirmation_sent_at || "") || 0;
-              const recoverySentMs = Date.parse(liveUser.recovery_sent_at || "") || 0;
-              const latestEmailSentMs = Math.max(confirmSentMs, recoverySentMs);
-
-              let emailLinkClicked = false;
-
-              if (challenge && nowMs - challenge.startedAt < 30 * 60_000) {
-                if (
-                  liveSignInStr &&
-                  liveSignInStr !== challenge.baselineLastSignInAt &&
-                  liveSignInMs >= challenge.startedAt - 60_000
-                ) {
-                  emailLinkClicked = true;
-                }
+            const proof = await verifyFreshEmailLinkProof(challenge, authSession.claims, nowMs);
+            if (proof.verified) {
+              const updated: SecurityPanelChallenge = {
+                userId: user.id,
+                startedAt: challenge?.startedAt || nowMs,
+                baselineLastSignInAt:
+                  proof.liveSignInStr ||
+                  challenge?.baselineLastSignInAt ||
+                  user.last_sign_in_at ||
+                  "",
+                baselineUpdatedAt:
+                  proof.liveUpdatedAt || challenge?.baselineUpdatedAt || user.updated_at || "",
+                verifiedAt: nowMs,
+              };
+              securityPanelChallenges.set(user.id, updated);
+              if (b2Config) {
+                await writeSecurityQuestionsBlob(
+                  `_security_panel_challenge/${user.id}.bin`,
+                  updated as unknown as Record<string, unknown>,
+                ).catch(() => {});
               }
-
-              // Also check if the user clicked the link in the most recent confirmation/recovery email within the last 20 minutes
-              if (
-                !emailLinkClicked &&
-                latestEmailSentMs > 0 &&
-                nowMs - latestEmailSentMs < 20 * 60_000 &&
-                liveSignInMs >= latestEmailSentMs - 1000
-              ) {
-                emailLinkClicked = true;
-              }
-
-              if (emailLinkClicked) {
-                const updated: SecurityPanelChallenge = {
-                  userId: user.id,
-                  startedAt: challenge?.startedAt || nowMs,
-                  baselineLastSignInAt: liveSignInStr,
-                  baselineUpdatedAt: liveUser.updated_at || "",
-                  verifiedAt: nowMs,
-                };
-                securityPanelChallenges.set(user.id, updated);
-                if (b2Config) {
-                  await writeSecurityQuestionsBlob(
-                    `_security_panel_challenge/${user.id}.bin`,
-                    updated as unknown as Record<string, unknown>,
-                  ).catch(() => {});
-                }
-                return new Response(JSON.stringify({ verified: true }), {
-                  status: 200,
-                  headers: JSON_SECURITY_HEADERS,
-                });
-              }
+              return new Response(JSON.stringify({ verified: true }), {
+                status: 200,
+                headers: JSON_SECURITY_HEADERS,
+              });
             }
 
             return new Response(JSON.stringify({ verified: false }), {
@@ -2754,7 +2923,17 @@ export const Route = createFileRoute("/api/storage-proxy")({
                 headers: JSON_SECURITY_HEADERS,
               });
             }
-            const parsedBody = rawBodyText ? (JSON.parse(rawBodyText) as unknown) : null;
+            let parsedBody: unknown = null;
+            if (rawBodyText) {
+              try {
+                parsedBody = JSON.parse(rawBodyText) as unknown;
+              } catch {
+                return new Response(JSON.stringify({ error: "Invalid JSON payload" }), {
+                  status: 400,
+                  headers: JSON_SECURITY_HEADERS,
+                });
+              }
+            }
             const storeScope = isB2CommunityTable(table) ? B2_COMMUNITY_SCOPE : user.id;
 
             let diaryRowsAfterMutate: Record<string, unknown>[] | null = null;

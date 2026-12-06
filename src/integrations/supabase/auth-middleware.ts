@@ -2,7 +2,6 @@ import { createMiddleware } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
 import { createClient } from "@supabase/supabase-js";
 import type { Database } from "./types";
-import { supabase as defaultSupabase } from "./client";
 
 export const requireSupabaseAuth = createMiddleware({ type: "function" }).server(
   async ({ next }) => {
@@ -31,16 +30,7 @@ export const requireSupabaseAuth = createMiddleware({ type: "function" }).server
     }
 
     if (!SUPABASE_URL || !SUPABASE_KEY) {
-      const userId = token.startsWith("mock-token-")
-        ? token.slice("mock-token-".length)
-        : "mock-user";
-      return next({
-        context: {
-          supabase: defaultSupabase,
-          userId,
-          claims: { sub: userId },
-        },
-      });
+      throw new Error("Unauthorized: Authentication service is not configured");
     }
 
     const supabase = createClient<Database>(SUPABASE_URL, SUPABASE_KEY, {

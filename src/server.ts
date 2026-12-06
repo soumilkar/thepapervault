@@ -78,7 +78,7 @@ function withSecurityHeaders(response: Response): Response {
   if (!headers.has("Content-Security-Policy")) {
     headers.set(
       "Content-Security-Policy",
-      "base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'self' https://*.google.com https://*.aistudio.google.com https://*.run.app",
+      "base-uri 'self'; object-src 'none'; frame-src 'none'; worker-src 'self'; form-action 'self'; frame-ancestors 'self' https://*.google.com https://*.aistudio.google.com https://*.run.app",
     );
   }
   return new Response(response.body, {

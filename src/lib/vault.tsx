@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -19,7 +20,8 @@ import {
   timingSafeEqualStr,
   zeroizeVaultKey,
 } from "@/lib/crypto";
-import { clearOfflineBlobUrls } from "@/lib/offline-supabase";
+import { clearCachedServerKey } from "@/lib/companion-transport";
+import { clearInMemoryTableCache, clearOfflineBlobUrls } from "@/lib/offline-supabase";
 import {
   createRecoveryEnvelope,
   fetchRemoteVaultMeta,
@@ -71,6 +73,9 @@ type VaultContextValue = {
 };
 
 const IDLE_LOCK_MS = 15 * 60 * 1000; // 15 minutes of inactivity auto-locks the vault
+const IDLE_CHECK_INTERVAL_MS = 15 * 1000; // Wall-clock heartbeat catches sleep/throttling
+export const VAULT_LOCKED_EVENT = "papervault:vault-locked";
+export const VAULT_LOCK_BC_CHANNEL = "papervault:vault_lock_sync_v1";
 
 const VaultContext = createContext<VaultContextValue | null>(null);
 let moduleScopedVaultValue: VaultContextValue | null = null;
@@ -457,6 +462,8 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
         deriveDataKey(passphrase, kdfSalt),
       ]);
       if (!timingSafeEqualStr(check, verifier)) {
+        // Immediately wipe derived key material for failed passphrase attempt
+        zeroizeVaultKey(dataKey);
         const failureResult = await reportVaultUnlockFailed(userId);
         setLockoutStatus({
           failedAttempts: failureResult.failedAttempts,
@@ -509,6 +516,8 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
 
       clearCachedLocalLockoutStatus(userId);
       setLockoutStatus(createDefaultLockoutStatus());
+      lastActivityAtRef.current = Date.now();
+      const unlockGeneration = ++lockGenerationRef.current;
       setKey(dataKey);
       setStatus("unlocked");
 
@@ -520,8 +529,14 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
         void reportVaultUnlockSucceeded(userId, check).catch(() => {});
       }
 
-      // Load or automatically enroll a Vault Recovery Key for this user in the background
-      window.setTimeout(() => {
+      // Load or automatically enroll a Vault Recovery Key for this user in the background.
+      // Guarded by unlockGeneration so locking immediately cancels any post-lock state write.
+      if (recoveryKeyTimerRef.current !== null) {
+        window.clearTimeout(recoveryKeyTimerRef.current);
+      }
+      recoveryKeyTimerRef.current = window.setTimeout(() => {
+        recoveryKeyTimerRef.current = null;
+        if (lockGenerationRef.current !== unlockGeneration) return;
         void (async () => {
           try {
             if (encryptedRecoveryKey?.ct && encryptedRecoveryKey?.iv && recoveryEnvelope) {
@@ -530,17 +545,20 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
                 encryptedRecoveryKey.ct,
                 encryptedRecoveryKey.iv,
               );
+              if (lockGenerationRef.current !== unlockGeneration) return;
               if (plainRecKey) {
                 setRecoveryKey(plainRecKey);
                 return;
               }
             }
+            if (lockGenerationRef.current !== unlockGeneration) return;
             // Auto-enroll a Recovery Key for accounts that didn't have one yet
             const newRecKey = generateRecoveryKey();
             const [envelope, encRecKey] = await Promise.all([
               createRecoveryEnvelope(passphrase, newRecKey),
               encryptText(dataKey, newRecKey),
             ]);
+            if (lockGenerationRef.current !== unlockGeneration) return;
             setRecoveryEnvelope(envelope);
             setEncryptedRecoveryKey(encRecKey);
             setRecoveryKey(newRecKey);
@@ -589,6 +607,7 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
         deriveDataKey(currentPassphrase, kdfSalt),
       ]);
       if (!timingSafeEqualStr(check, verifier)) {
+        zeroizeVaultKey(oldKey);
         throw new Error("Current passphrase is incorrect.");
       }
 
@@ -812,32 +831,142 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
     [userId, qc],
   );
 
-  const lock = useCallback(() => {
-    setKey(null);
-    setRecoveryKey(null);
-    setStatus(kdfSalt ? "locked" : "needs_setup");
-    moduleScopedVaultValue = null;
-    // Wipe all decrypted data from React Query memory cache immediately on lock
-    clearCryptoCache();
-    qc.clear();
-    clearOfflineBlobUrls();
-  }, [kdfSalt, qc]);
+  const lockGenerationRef = useRef(0);
+  const recoveryKeyTimerRef = useRef<number | null>(null);
+  const lastActivityAtRef = useRef<number>(Date.now());
 
-  // Auto-lock the vault and wipe memory after prolonged inactivity
+  const performLock = useCallback(
+    (broadcastToTabs = true) => {
+      lockGenerationRef.current += 1;
+      if (recoveryKeyTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(recoveryKeyTimerRef.current);
+        recoveryKeyTimerRef.current = null;
+      }
+      // Zeroize all in-memory post-quantum & symmetric key material immediately
+      clearCryptoCache();
+      clearCachedServerKey();
+      clearOfflineBlobUrls();
+      clearInMemoryTableCache();
+      qc.clear();
+      moduleScopedVaultValue = null;
+      setKey(null);
+      setRecoveryKey(null);
+      setStatus(kdfSalt ? "locked" : "needs_setup");
+
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent(VAULT_LOCKED_EVENT, { detail: { userId } }));
+        if (broadcastToTabs && "BroadcastChannel" in window) {
+          try {
+            const bc = new BroadcastChannel(VAULT_LOCK_BC_CHANNEL);
+            bc.postMessage({ type: "lock", userId });
+            bc.close();
+          } catch {
+            // ignore BroadcastChannel failures
+          }
+        }
+      }
+    },
+    [kdfSalt, qc, userId],
+  );
+
+  const lock = useCallback(() => {
+    performLock(true);
+  }, [performLock]);
+
+  // Auto-lock the vault and wipe memory after prolonged inactivity, laptop sleep, or cross-tab lock
   useEffect(() => {
     if (status !== "unlocked" || !key) return;
-    let timer = window.setTimeout(lock, IDLE_LOCK_MS);
-    const resetTimer = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(lock, IDLE_LOCK_MS);
+    lastActivityAtRef.current = Date.now();
+
+    const checkWallClockIdle = (): boolean => {
+      if (Date.now() - lastActivityAtRef.current >= IDLE_LOCK_MS) {
+        performLock(true);
+        return true;
+      }
+      return false;
     };
-    const events: (keyof WindowEventMap)[] = ["pointerdown", "keydown", "scroll", "focus"];
-    for (const ev of events) window.addEventListener(ev, resetTimer, { passive: true });
+
+    let timer = window.setTimeout(() => {
+      checkWallClockIdle();
+    }, IDLE_LOCK_MS);
+
+    const recordActivity = () => {
+      // Never extend an already-expired session (e.g. waking a sleeping device)
+      if (checkWallClockIdle()) return;
+      lastActivityAtRef.current = Date.now();
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        checkWallClockIdle();
+      }, IDLE_LOCK_MS);
+    };
+
+    const handleResumeCheck = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      checkWallClockIdle();
+    };
+
+    const handlePageUnload = () => {
+      lockGenerationRef.current += 1;
+      if (recoveryKeyTimerRef.current !== null) {
+        window.clearTimeout(recoveryKeyTimerRef.current);
+        recoveryKeyTimerRef.current = null;
+      }
+      clearCryptoCache();
+      clearCachedServerKey();
+      clearOfflineBlobUrls();
+      clearInMemoryTableCache();
+      moduleScopedVaultValue = null;
+    };
+
+    const heartbeat = window.setInterval(checkWallClockIdle, IDLE_CHECK_INTERVAL_MS);
+
+    const activeEvents: (keyof WindowEventMap)[] = [
+      "pointerdown",
+      "keydown",
+      "scroll",
+      "touchstart",
+    ];
+    for (const ev of activeEvents) {
+      window.addEventListener(ev, recordActivity, { passive: true });
+    }
+    window.addEventListener("focus", handleResumeCheck, { passive: true });
+    document.addEventListener("visibilitychange", handleResumeCheck);
+    window.addEventListener("pagehide", handlePageUnload);
+    window.addEventListener("beforeunload", handlePageUnload);
+
+    let bc: BroadcastChannel | null = null;
+    if ("BroadcastChannel" in window) {
+      try {
+        bc = new BroadcastChannel(VAULT_LOCK_BC_CHANNEL);
+        bc.onmessage = (ev: MessageEvent<{ type?: string; userId?: string }>) => {
+          if (ev.data?.type === "lock" && (!ev.data.userId || ev.data.userId === userId)) {
+            performLock(false);
+          }
+        };
+      } catch {
+        bc = null;
+      }
+    }
+
     return () => {
       window.clearTimeout(timer);
-      for (const ev of events) window.removeEventListener(ev, resetTimer);
+      window.clearInterval(heartbeat);
+      for (const ev of activeEvents) window.removeEventListener(ev, recordActivity);
+      window.removeEventListener("focus", handleResumeCheck);
+      document.removeEventListener("visibilitychange", handleResumeCheck);
+      window.removeEventListener("pagehide", handlePageUnload);
+      window.removeEventListener("beforeunload", handlePageUnload);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
     };
-  }, [status, key, lock]);
+  }, [status, key, userId, performLock]);
 
   const value = useMemo(
     () => ({
@@ -872,10 +1001,20 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
     ],
   );
 
-  moduleScopedVaultValue = value;
+  // Never keep key or recoveryKey references in module scope when vault is not unlocked
+  moduleScopedVaultValue = status === "unlocked" && key ? value : null;
 
   useEffect(() => {
     return () => {
+      lockGenerationRef.current += 1;
+      if (recoveryKeyTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(recoveryKeyTimerRef.current);
+        recoveryKeyTimerRef.current = null;
+      }
+      clearCryptoCache();
+      clearCachedServerKey();
+      clearOfflineBlobUrls();
+      clearInMemoryTableCache();
       moduleScopedVaultValue = null;
     };
   }, []);

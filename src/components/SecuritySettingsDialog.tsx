@@ -6,6 +6,7 @@ import {
   Download,
   KeyRound,
   Lock,
+  LogOut,
   Mail,
   RefreshCw,
   ShieldAlert,
@@ -20,8 +21,15 @@ import {
   setPendingEmailIntent,
   supabase,
 } from "@/integrations/supabase/client";
-import { getFreshAccessToken } from "@/lib/offline-supabase";
-import { useVault } from "@/lib/vault";
+import { clearCryptoCache } from "@/lib/crypto";
+import { clearAllOfflineUserData, getFreshAccessToken } from "@/lib/offline-supabase";
+import {
+  boundApiFetch,
+  broadcastSignOutToOtherTabs,
+  clearDeviceSessionBinding,
+  revokeServerSession,
+} from "@/lib/session-binding";
+import { useVault, VAULT_LOCKED_EVENT } from "@/lib/vault";
 import { formatAuthErrorMessage } from "@/lib/vault-lockout";
 import {
   buildSecurityQuestionsRecord,
@@ -111,7 +119,7 @@ async function startSecurityPanelChallengeOnServer(): Promise<void> {
   try {
     const token = await getFreshAccessToken();
     if (!token) return;
-    await fetch(`/api/storage-proxy?action=security-panel-challenge-start`, {
+    await boundApiFetch(`/api/storage-proxy?action=security-panel-challenge-start`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -124,11 +132,11 @@ async function startSecurityPanelChallengeOnServer(): Promise<void> {
   }
 }
 
-async function completeSecurityPanelChallengeOnServer(): Promise<void> {
+async function completeSecurityPanelChallengeOnServer(): Promise<boolean> {
   try {
     const token = await getFreshAccessToken();
-    if (!token) return;
-    await fetch(`/api/storage-proxy?action=security-panel-challenge-complete`, {
+    if (!token) return false;
+    const res = await boundApiFetch(`/api/storage-proxy?action=security-panel-challenge-complete`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -136,8 +144,11 @@ async function completeSecurityPanelChallengeOnServer(): Promise<void> {
       },
       body: JSON.stringify({}),
     });
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => ({}))) as { verified?: boolean };
+    return Boolean(data.verified);
   } catch {
-    // ignore
+    return false;
   }
 }
 
@@ -145,7 +156,7 @@ async function checkSecurityPanelChallengeStatusOnServer(): Promise<boolean> {
   try {
     const token = await getFreshAccessToken();
     if (!token) return false;
-    const res = await fetch(
+    const res = await boundApiFetch(
       `/api/storage-proxy?action=security-panel-challenge-status&_t=${Date.now()}`,
       {
         method: "POST",
@@ -171,23 +182,28 @@ export async function consumeSecurityEmailCallback(userId: string): Promise<bool
     const search = new URLSearchParams(window.location.search);
     const hash = window.location.hash || "";
 
-    const hasUrlCallbackIndicator =
+    // Only real Supabase auth callbacks (never unverified client query flags)
+    const hasAuthCallbackIndicator =
       Boolean(callbackIntent) ||
       search.has("code") ||
       search.has("token_hash") ||
-      search.has("security_nonce") ||
-      search.get("security_verified") === "1" ||
       hash.includes("access_token=") ||
       hash.includes("type=magiclink") ||
       hash.includes("type=recovery") ||
       search.get("type") === "recovery" ||
       search.get("type") === "magiclink";
 
-    if (!hasUrlCallbackIndicator) return false;
+    if (!hasAuthCallbackIndicator) return false;
 
     window.sessionStorage.removeItem(EMAIL_AUTH_CALLBACK_STORAGE_KEY);
+
+    // Require cryptographic server-side confirmation of fresh email sign-in / OTP proof
+    const serverConfirmed = await completeSecurityPanelChallengeOnServer();
+    if (!serverConfirmed) {
+      return false;
+    }
+
     markSecurityPanelEmailVerified(userId);
-    void completeSecurityPanelChallengeOnServer();
 
     if ("BroadcastChannel" in window) {
       try {
@@ -234,6 +250,7 @@ export function SecuritySettingsDialog({
   const [confirmAccountPassword, setConfirmAccountPassword] = useState("");
   const [accountBusy, setAccountBusy] = useState(false);
   const [sendingResetEmail, setSendingResetEmail] = useState(false);
+  const [signingOutAll, setSigningOutAll] = useState(false);
 
   // Vault Passphrase state
   const [currentPassphrase, setCurrentPassphrase] = useState("");
@@ -275,6 +292,31 @@ export function SecuritySettingsDialog({
       }
     }
   }, [open, initialTab, userId]);
+
+  // Immediately close dialog and purge all sensitive inputs & email verification on vault lock
+  useEffect(() => {
+    const wipeAndClose = () => {
+      clearSecurityPanelEmailVerified(userId);
+      setEmailVerified(false);
+      setConfirmEmailSent(false);
+      setNewAccountPassword("");
+      setConfirmAccountPassword("");
+      setCurrentPassphrase("");
+      setNewPassphrase("");
+      setConfirmPassphrase("");
+      setRegenPassphrase("");
+      setShowRegenForm(false);
+      setSqRecord(null);
+      setEditingQuestions(false);
+      onOpenChange(false);
+    };
+    if (status !== "unlocked" && open) {
+      wipeAndClose();
+    }
+    if (typeof window === "undefined") return;
+    window.addEventListener(VAULT_LOCKED_EVENT, wipeAndClose);
+    return () => window.removeEventListener(VAULT_LOCKED_EVENT, wipeAndClose);
+  }, [status, open, userId, onOpenChange]);
 
   useEffect(() => {
     const syncVerifiedState = () => {
@@ -459,6 +501,25 @@ export function SecuritySettingsDialog({
       toast.error(formatAuthErrorMessage(err, "Failed to send reset email"));
     } finally {
       setSendingResetEmail(false);
+    }
+  };
+
+  const handleSignOutAllDevices = async () => {
+    setSigningOutAll(true);
+    try {
+      const token = await getFreshAccessToken().catch(() => null);
+      await revokeServerSession(token, "all");
+      clearSecurityPanelEmailVerified(userId);
+      broadcastSignOutToOtherTabs(userId);
+      clearCryptoCache();
+      clearAllOfflineUserData();
+      await clearDeviceSessionBinding().catch(() => {});
+      await supabase.auth.signOut({ scope: "global" }).catch(() => {});
+      toast.success("Signed out on all devices.");
+      window.location.href = "/auth";
+    } catch {
+      toast.error("Could not sign out all devices. Please try again.");
+      setSigningOutAll(false);
     }
   };
 
@@ -805,7 +866,7 @@ export function SecuritySettingsDialog({
                 </form>
 
                 {userEmail && (
-                  <div className="border-t border-border/60 pt-3">
+                  <div className="border-t border-border/60 pt-3 space-y-2">
                     <button
                       type="button"
                       disabled={sendingResetEmail}
@@ -817,6 +878,20 @@ export function SecuritySettingsDialog({
                         {sendingResetEmail
                           ? "Sending email..."
                           : `Email a password reset link to ${userEmail}`}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={signingOutAll}
+                      onClick={() => void handleSignOutAllDevices()}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive hover:bg-destructive/10 disabled:opacity-60"
+                    >
+                      <LogOut className="size-3.5" />
+                      <span>
+                        {signingOutAll
+                          ? "Revoking all sessions..."
+                          : "Sign out on all devices & revoke sessions"}
                       </span>
                     </button>
                   </div>

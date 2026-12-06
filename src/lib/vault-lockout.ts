@@ -1,4 +1,5 @@
 import { getFreshAccessToken } from "@/lib/offline-supabase";
+import { boundApiFetch } from "@/lib/session-binding";
 import type { SecurityQuestionsChallenge } from "@/lib/security-questions";
 
 export const INITIAL_MAX_PASSPHRASE_ATTEMPTS = 5;
@@ -230,15 +231,18 @@ export async function fetchVaultLockoutStatus(userId: string): Promise<VaultLock
   try {
     const token = await getFreshAccessToken();
     if (!token) return local ?? createDefaultLockoutStatus();
-    const res = await fetch(`/api/storage-proxy?action=vault-lockout-status&_t=${Date.now()}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    const res = await boundApiFetch(
+      `/api/storage-proxy?action=vault-lockout-status&_t=${Date.now()}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({}),
+        cache: "no-store",
       },
-      body: JSON.stringify({}),
-      cache: "no-store",
-    });
+    );
     if (res.ok) {
       const remote = (await res.json()) as VaultLockoutStatus;
       // Trust server when server has state or cleared state; only preserve local if local had offline failures
@@ -270,7 +274,7 @@ export async function reportVaultUnlockFailed(userId: string): Promise<VaultLock
     try {
       const token = await getFreshAccessToken();
       if (token) {
-        const res = await fetch(`/api/storage-proxy?action=vault-unlock-failed`, {
+        const res = await boundApiFetch(`/api/storage-proxy?action=vault-unlock-failed`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
@@ -379,7 +383,7 @@ export async function reportVaultUnlockSucceeded(userId: string, verifier?: stri
   if (typeof navigator !== "undefined" && navigator.onLine) {
     const token = await getFreshAccessToken();
     if (token) {
-      const res = await fetch(`/api/storage-proxy?action=vault-unlock-succeeded`, {
+      const res = await boundApiFetch(`/api/storage-proxy?action=vault-unlock-succeeded`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,

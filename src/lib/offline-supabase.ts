@@ -5,6 +5,7 @@
 // so the entire app works 100% offline (except live AI generation, which requires internet).
 
 import { getBrowserNow } from "@/lib/browser-time";
+import { boundApiFetch } from "@/lib/session-binding";
 
 const DB_NAME = "papervault_offline_v1";
 const DB_VERSION = 1;
@@ -833,6 +834,12 @@ function buildPostgrestResponse(
   return new Response(JSON.stringify(rows), { status, headers: resHeaders });
 }
 
+export function clearInMemoryTableCache(): void {
+  memTableCache.clear();
+  recentRevalidations.clear();
+  inFlightTableSyncs.clear();
+}
+
 export function clearAllOfflineUserData() {
   memTableCache.clear();
   hydratedTables.clear();
@@ -1041,6 +1048,23 @@ async function quickFetch(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const urlStr =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const isInternalApi =
+      urlStr.startsWith("/api/") ||
+      (typeof window !== "undefined" && urlStr.startsWith(`${window.location.origin}/api/`));
+
+    if (isInternalApi && typeof input === "string") {
+      return await boundApiFetch(
+        input,
+        {
+          ...init,
+          signal: controller.signal,
+        },
+        nativeFetch,
+      );
+    }
+
     return await nativeFetch(input, {
       ...init,
       signal: controller.signal,

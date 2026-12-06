@@ -175,9 +175,7 @@ if (typeof window !== "undefined") {
       initHash.includes("type=email") ||
       initSearch.includes("code=") ||
       initSearch.includes("token_hash=") ||
-      initSearch.includes("type=magiclink") ||
-      initSearch.includes("security_nonce=") ||
-      initSearch.includes("security_verified=1");
+      initSearch.includes("type=magiclink");
 
     if (isAuthRedirect) {
       const resolvedIntent: EmailCallbackIntent = isRecoveryRedirect
@@ -311,6 +309,11 @@ function createSupabaseClient(): SupabaseClient<Database> {
 
   if (typeof window !== "undefined") {
     const signedUrlMemCache = new Map<string, { signedUrl: string; expiresAt: number }>();
+    if (typeof window !== "undefined") {
+      window.addEventListener("papervault:vault-locked", () => {
+        signedUrlMemCache.clear();
+      });
+    }
     const SIGNED_URL_TTL_MS = 45 * 60 * 1000;
 
     const origGetSession = client.auth.getSession.bind(client.auth);

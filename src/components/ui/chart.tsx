@@ -61,10 +61,14 @@ const ChartContainer = React.forwardRef<
 });
 ChartContainer.displayName = "Chart";
 
+const SAFE_CSS_IDENT_RE = /^[A-Za-z0-9_-]+$/;
+const SAFE_CSS_COLOR_RE = /^[#A-Za-z0-9(),.%\s/-]+$/;
+
 const ChartStyle = ({ id, config }: { id: string; config: ChartConfig }) => {
   const colorConfig = Object.entries(config).filter(([, config]) => config.theme || config.color);
+  const safeId = SAFE_CSS_IDENT_RE.test(id) ? id : "";
 
-  if (!colorConfig.length) {
+  if (!colorConfig.length || !safeId) {
     return null;
   }
 
@@ -74,12 +78,14 @@ const ChartStyle = ({ id, config }: { id: string; config: ChartConfig }) => {
         __html: Object.entries(THEMES)
           .map(
             ([theme, prefix]) => `
-${prefix} [data-chart=${id}] {
+${prefix} [data-chart=${safeId}] {
 ${colorConfig
   .map(([key, itemConfig]) => {
     const color = itemConfig.theme?.[theme as keyof typeof itemConfig.theme] || itemConfig.color;
-    return color ? `  --color-${key}: ${color};` : null;
+    if (!color || !SAFE_CSS_IDENT_RE.test(key) || !SAFE_CSS_COLOR_RE.test(color)) return null;
+    return `  --color-${key}: ${color};`;
   })
+  .filter(Boolean)
   .join("\n")}
 }
 `,

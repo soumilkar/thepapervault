@@ -399,13 +399,28 @@ export async function b2DeleteStorageObjects(
 
 const runtimeFallbackSecret = toHex(crypto.getRandomValues(new Uint8Array(32)).buffer);
 
-function getProxySigningSecret(request?: Request): string {
+function isBlockedInternalObjectPath(path: string): boolean {
+  const clean = path.trim().replace(/^\/+/, "");
   return (
+    !clean ||
+    clean.startsWith("_") ||
+    clean.includes("..") ||
+    clean.includes("security-questions") ||
+    clean.includes("_security_questions") ||
+    clean.includes("_vault_lockout") ||
+    clean.includes("vault-lockout") ||
+    clean.includes("_security_panel_challenge")
+  );
+}
+
+async function getDerivedProxySigningKey(request?: Request): Promise<string> {
+  const rawSecret =
+    readServerEnv("PROXY_SIGNING_SECRET", request) ||
     readServerEnv("B2_APPLICATION_KEY", request) ||
     readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
     readServerEnv("GROQ_API_KEY", request) ||
-    runtimeFallbackSecret
-  );
+    runtimeFallbackSecret;
+  return toHex(await hmacSha256(rawSecret, "papervault:proxy-download-signing-key:v2"));
 }
 
 export async function createSignedProxyDownloadUrl(
@@ -414,9 +429,12 @@ export async function createSignedProxyDownloadUrl(
   path: string,
   expiresInSec = 3600,
 ): Promise<string> {
+  if (isBlockedInternalObjectPath(path)) {
+    throw new Error("Refusing to sign internal storage path");
+  }
   const safeTtl = Math.min(Math.max(60, expiresInSec), 7200);
   const exp = Math.floor(Date.now() / 1000) + safeTtl;
-  const secret = getProxySigningSecret(request);
+  const secret = await getDerivedProxySigningKey(request);
   const payload = `${bucket}:${path}:${exp}`;
   const sig = toHex(await hmacSha256(secret, payload));
   return `/api/storage-proxy?action=download&bucket=${encodeURIComponent(bucket)}&path=${encodeURIComponent(path)}&exp=${exp}&sig=${sig}`;
@@ -429,12 +447,15 @@ export async function verifySignedProxyDownloadUrl(
   expStr: string,
   sig: string,
 ): Promise<boolean> {
+  if (isBlockedInternalObjectPath(path)) {
+    return false;
+  }
   const nowSec = Math.floor(Date.now() / 1000);
   const exp = parseInt(expStr, 10);
   if (Number.isNaN(exp) || exp < nowSec || exp > nowSec + 7200) {
     return false;
   }
-  const secret = getProxySigningSecret(request);
+  const secret = await getDerivedProxySigningKey(request);
   const payload = `${bucket}:${path}:${exp}`;
   const expectedSig = toHex(await hmacSha256(secret, payload));
   if (expectedSig.length !== sig.length) return false;

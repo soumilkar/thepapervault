@@ -13,6 +13,7 @@ import {
   zeroizeVaultKey,
 } from "@/lib/crypto";
 import { getFreshAccessToken } from "@/lib/offline-supabase";
+import { boundApiFetch } from "@/lib/session-binding";
 import { clearAllEncryptedVoiceDrafts } from "@/lib/voice-notes";
 
 export type RecoveryEnvelope = {
@@ -98,7 +99,7 @@ export async function fetchRemoteVaultMeta(userId: string): Promise<VaultMetaRec
   try {
     const token = await getFreshAccessToken();
     if (token) {
-      const res = await fetch(
+      const res = await boundApiFetch(
         `/api/storage-proxy?action=download&bucket=${encodeURIComponent(VAULT_META_BUCKET)}&path=${encodeURIComponent(vaultMetaStoragePath(userId))}&_t=${Date.now()}`,
         {
           headers: { Authorization: `Bearer ${token}` },
@@ -133,7 +134,7 @@ export async function writeRemoteVaultMeta(record: VaultMetaRecord): Promise<voi
     try {
       const token = await getFreshAccessToken();
       if (token) {
-        const res = await fetch(
+        const res = await boundApiFetch(
           `/api/storage-proxy?action=upload&bucket=${encodeURIComponent(VAULT_META_BUCKET)}&path=${encodeURIComponent(vaultMetaStoragePath(record.user_id))}&upsert=true`,
           {
             method: "POST",
@@ -174,7 +175,7 @@ async function reencryptStorageJsonFile(
     try {
       const token = await getFreshAccessToken();
       if (token) {
-        const res = await fetch(
+        const res = await boundApiFetch(
           `/api/storage-proxy?action=download&bucket=${encodeURIComponent(bucket)}&path=${encodeURIComponent(path)}&_t=${Date.now()}`,
           {
             headers: { Authorization: `Bearer ${token}` },
@@ -227,7 +228,7 @@ async function reencryptStorageJsonFile(
     try {
       const token = await getFreshAccessToken();
       if (token) {
-        const res = await fetch(
+        const res = await boundApiFetch(
           `/api/storage-proxy?action=upload&bucket=${encodeURIComponent(bucket)}&path=${encodeURIComponent(path)}&upsert=true`,
           {
             method: "POST",
@@ -276,7 +277,7 @@ async function reencryptVoiceAttachmentsInJson(
         const iv = typeof rec.iv === "string" ? rec.iv : "";
         if (!path || !iv) return item;
         try {
-          const dlRes = await fetch(
+          const dlRes = await boundApiFetch(
             `/api/storage-proxy?action=download&bucket=media&path=${encodeURIComponent(path)}&_t=${Date.now()}`,
             {
               headers: { Authorization: `Bearer ${token}` },
@@ -287,7 +288,7 @@ async function reencryptVoiceAttachmentsInJson(
           const encBuf = await dlRes.arrayBuffer();
           const plainBuf = await decryptBytes(oldKey, encBuf, iv);
           const { blob: newEncBlob, iv: newIv } = await encryptRawBytes(newKey, plainBuf);
-          const upRes = await fetch(
+          const upRes = await boundApiFetch(
             `/api/storage-proxy?action=upload&bucket=media&path=${encodeURIComponent(path)}&upsert=true`,
             {
               method: "POST",
@@ -456,7 +457,7 @@ export async function reencryptUserVaultData(
     }
     if (g.iv && g.storage_path && token) {
       try {
-        const dlRes = await fetch(
+        const dlRes = await boundApiFetch(
           `/api/storage-proxy?action=download&bucket=gallery&path=${encodeURIComponent(g.storage_path)}&_t=${Date.now()}`,
           {
             headers: { Authorization: `Bearer ${token}` },
@@ -467,7 +468,7 @@ export async function reencryptUserVaultData(
           const encBuf = await dlRes.arrayBuffer();
           const plainBuf = await decryptBytes(oldKey, encBuf, g.iv);
           const { blob: newEncBlob, iv: newIv } = await encryptRawBytes(newKey, plainBuf);
-          const upRes = await fetch(
+          const upRes = await boundApiFetch(
             `/api/storage-proxy?action=upload&bucket=gallery&path=${encodeURIComponent(g.storage_path)}&upsert=true`,
             {
               method: "POST",

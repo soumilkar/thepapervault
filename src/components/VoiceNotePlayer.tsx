@@ -8,6 +8,7 @@ import {
   type VoiceNoteAttachment,
 } from "@/lib/voice-notes";
 import { peekDecryptedMediaUrl } from "@/lib/offline-supabase";
+import { VAULT_LOCKED_EVENT } from "@/lib/vault";
 
 export const VoiceNotePlayer = memo(function VoiceNotePlayer({
   voiceNote,
@@ -36,6 +37,23 @@ export const VoiceNotePlayer = memo(function VoiceNotePlayer({
     setCurrentTime(0);
     setDurationSec(voiceNote.durationMs > 0 ? voiceNote.durationMs / 1000 : 0);
   }, [voiceNote.id, voiceNote.path, voiceNote.iv, voiceNote.durationMs]);
+
+  useEffect(() => {
+    const onLock = () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
+      setSrc(null);
+      setPlaying(false);
+      setCurrentTime(0);
+    };
+    if (!cryptoKey) {
+      onLock();
+    }
+    if (typeof window === "undefined") return;
+    window.addEventListener(VAULT_LOCKED_EVENT, onLock);
+    return () => window.removeEventListener(VAULT_LOCKED_EVENT, onLock);
+  }, [cryptoKey]);
 
   useEffect(() => {
     const el = audioRef.current;

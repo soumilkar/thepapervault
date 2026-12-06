@@ -22,7 +22,7 @@ import {
   Moon,
   Sun,
 } from "lucide-react";
-import { VaultProvider, useVault } from "@/lib/vault";
+import { VaultProvider, useVault, VAULT_LOCKED_EVENT } from "@/lib/vault";
 import { ThemeToggleButton, useTheme } from "@/lib/theme";
 import { clearCryptoCache } from "@/lib/crypto";
 import { VaultGate } from "@/components/VaultGate";
@@ -39,12 +39,20 @@ import { toast } from "sonner";
 import {
   clearAllOfflineUserData,
   getCachedAuthSession,
+  getFreshAccessToken,
   OFFLINE_DATA_UPDATED_EVENT,
   OFFLINE_SYNC_SUCCESS_EVENT,
   resetSessionSyncCache,
   syncAllToBackblazeB2,
   triggerAutoSync,
 } from "@/lib/offline-supabase";
+import {
+  broadcastSignOutToOtherTabs,
+  clearDeviceSessionBinding,
+  revokeServerSession,
+  SESSION_HIJACK_EVENT,
+  SESSION_SIGN_OUT_BC_CHANNEL,
+} from "@/lib/session-binding";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -249,57 +257,32 @@ function AuthedLayout() {
       }
     };
 
-    const handleFocusOrVisible = () => {
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      if (typeof navigator !== "undefined" && navigator.onLine) {
-        resetSessionSyncCache();
-        triggerAutoSync(0);
-        refreshAllDeviceQueries();
-      }
-    };
-
-    const periodicSyncInterval =
-      typeof window !== "undefined"
-        ? window.setInterval(() => {
-            if (
-              typeof document !== "undefined" &&
-              document.visibilityState === "visible" &&
-              typeof navigator !== "undefined" &&
-              navigator.onLine
-            ) {
-              triggerAutoSync(0);
-              refreshAllDeviceQueries();
-            }
-          }, 20000)
-        : undefined;
-
     if (typeof window !== "undefined") {
       window.addEventListener(OFFLINE_SYNC_SUCCESS_EVENT, handleSyncSuccess);
       window.addEventListener(OFFLINE_DATA_UPDATED_EVENT, handleDataUpdated);
-      window.addEventListener("focus", handleFocusOrVisible);
-      document.addEventListener("visibilitychange", handleFocusOrVisible);
     }
     return () => {
       if (typeof window !== "undefined") {
         window.removeEventListener(OFFLINE_SYNC_SUCCESS_EVENT, handleSyncSuccess);
         window.removeEventListener(OFFLINE_DATA_UPDATED_EVENT, handleDataUpdated);
-        window.removeEventListener("focus", handleFocusOrVisible);
-        document.removeEventListener("visibilitychange", handleFocusOrVisible);
-        if (periodicSyncInterval !== undefined) {
-          window.clearInterval(periodicSyncInterval);
-        }
       }
     };
   }, [qc]);
 
   const forcingSignOutRef = useRef(false);
 
-  const handleSignOut = async (noticeDetail?: ForceSignOutDetail) => {
+  const handleSignOut = async (noticeDetail?: ForceSignOutDetail, broadcast = true) => {
+    const activeToken = await getFreshAccessToken().catch(() => null);
     clearSecurityPanelEmailVerified(user.id);
     memAuthedUser = null;
     memProfileDisplayName = null;
+    if (broadcast) {
+      broadcastSignOutToOtherTabs(user.id);
+    }
+    await revokeServerSession(activeToken, "current");
     clearCryptoCache();
     clearAllOfflineUserData();
+    await clearDeviceSessionBinding().catch(() => {});
     qc.clear();
     await supabase.auth.signOut().catch(() => {});
     if (noticeDetail && typeof window !== "undefined") {
@@ -330,9 +313,39 @@ function AuthedLayout() {
       const detail = (e as CustomEvent<ForceSignOutDetail>).detail;
       void handleSignOut(detail ?? { notice: "vault_attempts_signout" });
     };
+    const onSessionHijack = () => {
+      if (forcingSignOutRef.current) return;
+      forcingSignOutRef.current = true;
+      toast.error("Session security check failed. Signing out for your protection.");
+      void handleSignOut();
+    };
+    let signOutBc: BroadcastChannel | null = null;
+    if ("BroadcastChannel" in window) {
+      try {
+        signOutBc = new BroadcastChannel(SESSION_SIGN_OUT_BC_CHANNEL);
+        signOutBc.onmessage = (ev: MessageEvent<{ type?: string; userId?: string }>) => {
+          if (ev.data?.type === "sign_out" && (!ev.data.userId || ev.data.userId === user.id)) {
+            if (forcingSignOutRef.current) return;
+            forcingSignOutRef.current = true;
+            void handleSignOut(undefined, false);
+          }
+        };
+      } catch {
+        signOutBc = null;
+      }
+    }
     window.addEventListener(SIGN_OUT_TO_AUTH_EVENT, onForceSignOut);
+    window.addEventListener(SESSION_HIJACK_EVENT, onSessionHijack);
     return () => {
       window.removeEventListener(SIGN_OUT_TO_AUTH_EVENT, onForceSignOut);
+      window.removeEventListener(SESSION_HIJACK_EVENT, onSessionHijack);
+      if (signOutBc) {
+        try {
+          signOutBc.close();
+        } catch {
+          // ignore
+        }
+      }
     };
   });
 
@@ -398,8 +411,8 @@ function AuthedLayout() {
         </header>
         <main className="mx-auto max-w-6xl px-4 pb-10 pt-28 sm:px-6 sm:pt-32">
           <VaultOfflineWarmer userId={user.id} />
-          <GlobalSecurityDialogHost userId={user.id} userEmail={user.email} />
           <VaultGate userId={user.id} userEmail={user.email}>
+            <GlobalSecurityDialogHost userId={user.id} userEmail={user.email} />
             <SecurityQuestionsOnboardingModal userId={user.id} />
             <Outlet />
           </VaultGate>
@@ -449,12 +462,18 @@ function GlobalSecurityDialogHost({ userId, userEmail }: { userId: string; userE
         triggerEmailUnlock();
       };
 
+      const onVaultLocked = () => {
+        setSecurityOpen(false);
+      };
+
       window.addEventListener(OPEN_SECURITY_DIALOG_EVENT, onOpenRequest);
       window.addEventListener(EMAIL_AUTH_CALLBACK_EVENT, onEmailCallback);
+      window.addEventListener(VAULT_LOCKED_EVENT, onVaultLocked);
       return () => {
         cancelled = true;
         window.removeEventListener(OPEN_SECURITY_DIALOG_EVENT, onOpenRequest);
         window.removeEventListener(EMAIL_AUTH_CALLBACK_EVENT, onEmailCallback);
+        window.removeEventListener(VAULT_LOCKED_EVENT, onVaultLocked);
       };
     }
 
@@ -476,39 +495,61 @@ function GlobalSecurityDialogHost({ userId, userEmail }: { userId: string; userE
 
 function VaultOfflineWarmer({ userId }: { userId: string }) {
   const { status, key } = useVault();
+  const qc = useQueryClient();
   const hasWarmed = useRef(false);
 
   useEffect(() => {
-    if (status !== "unlocked" || !key || typeof window === "undefined" || !navigator.onLine) return;
-    triggerAutoSync(1500);
-    if (hasWarmed.current) return;
-    hasWarmed.current = true;
+    if (status !== "unlocked" || !key || typeof window === "undefined") {
+      hasWarmed.current = false;
+      return;
+    }
 
-    // Wait until the app has been open and idle for 15+ seconds before warming metadata
-    const scheduleWarm = (fn: () => Promise<unknown>, delayMs: number) => {
-      return window.setTimeout(() => {
-        if (typeof window !== "undefined" && "requestIdleCallback" in window) {
-          window.requestIdleCallback(() => void fn(), { timeout: 10000 });
-        } else {
-          void fn();
-        }
-      }, delayMs);
+    const refreshWhenUnlocked = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (!navigator.onLine) return;
+      resetSessionSyncCache();
+      triggerAutoSync(0);
+      qc.invalidateQueries({ queryKey: ["notes"] });
+      qc.invalidateQueries({ queryKey: ["diary"] });
+      qc.invalidateQueries({ queryKey: ["gallery"] });
+      qc.invalidateQueries({ queryKey: ["dashboard-counts"] });
     };
+
+    window.addEventListener("focus", refreshWhenUnlocked);
+    document.addEventListener("visibilitychange", refreshWhenUnlocked);
+    const periodicInterval = window.setInterval(refreshWhenUnlocked, 20000);
 
     const timers: number[] = [];
-
-    timers.push(
-      scheduleWarm(async () => {
-        await supabase.from("note_folders").select("id,name,parent_id").eq("user_id", userId);
-        await supabase.from("diary_folders").select("id,name,parent_id").eq("user_id", userId);
-        await syncAllToBackblazeB2().catch(() => {});
-      }, 6000),
-    );
+    if (navigator.onLine) {
+      triggerAutoSync(1500);
+      if (!hasWarmed.current) {
+        hasWarmed.current = true;
+        const scheduleWarm = (fn: () => Promise<unknown>, delayMs: number) => {
+          return window.setTimeout(() => {
+            if (typeof window !== "undefined" && "requestIdleCallback" in window) {
+              window.requestIdleCallback(() => void fn(), { timeout: 10000 });
+            } else {
+              void fn();
+            }
+          }, delayMs);
+        };
+        timers.push(
+          scheduleWarm(async () => {
+            await supabase.from("note_folders").select("id,name,parent_id").eq("user_id", userId);
+            await supabase.from("diary_folders").select("id,name,parent_id").eq("user_id", userId);
+            await syncAllToBackblazeB2().catch(() => {});
+          }, 6000),
+        );
+      }
+    }
 
     return () => {
+      window.removeEventListener("focus", refreshWhenUnlocked);
+      document.removeEventListener("visibilitychange", refreshWhenUnlocked);
+      window.clearInterval(periodicInterval);
       for (const t of timers) window.clearTimeout(t);
     };
-  }, [status, key, userId]);
+  }, [status, key, userId, qc]);
 
   return null;
 }

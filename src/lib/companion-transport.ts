@@ -7,6 +7,7 @@
 
 import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 import { sha3_512 } from "@noble/hashes/sha3.js";
+import { boundApiFetch } from "@/lib/session-binding";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -153,6 +154,14 @@ export interface CachedServerPublicKey {
 
 let clientCachedServerKey: CachedServerPublicKey | null = null;
 let clientKeyFetchPromise: Promise<CachedServerPublicKey> | null = null;
+
+export function clearCachedServerKey(): void {
+  if (clientCachedServerKey?.pqPublicKey) {
+    clientCachedServerKey.pqPublicKey.fill(0);
+  }
+  clientCachedServerKey = null;
+  clientKeyFetchPromise = null;
+}
 
 export async function importServerTransportPublicKey(
   data: Partial<ServerTransportPublicKeyResponse>,
@@ -353,7 +362,7 @@ export async function postEncryptedCompanionRequest(
   envelope: EncryptedCompanionEnvelope;
 }> {
   let attempt = await encryptCompanionRequest(accessToken, payload, false);
-  let response = await fetch(url, {
+  let response = await boundApiFetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -365,7 +374,7 @@ export async function postEncryptedCompanionRequest(
   // If the server rotated its ephemeral PQ+ECDH keypair, refresh once and retry transparently
   if (response.status === 409 && response.headers.get("x-companion-key-mismatch") === "1") {
     attempt = await encryptCompanionRequest(accessToken, payload, true);
-    response = await fetch(url, {
+    response = await boundApiFetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

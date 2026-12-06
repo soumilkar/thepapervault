@@ -14,6 +14,7 @@ import {
   type EncryptedVoiceSegment,
   type VoiceNoteAttachment,
 } from "@/lib/voice-notes";
+import { VAULT_LOCKED_EVENT } from "@/lib/vault";
 
 type LocalSegment = {
   blob: Blob;
@@ -301,13 +302,36 @@ export function useVoiceNoteRecorder({
       }
     };
 
+    const wipeOnVaultLock = () => {
+      recordingRequestIdRef.current += 1;
+      isStartingRef.current = false;
+      stopPreviewAudio();
+      if (mediaRecorderRef.current) {
+        const rec = mediaRecorderRef.current;
+        mediaRecorderRef.current = null;
+        try {
+          if (rec.state !== "inactive") rec.stop();
+        } catch {
+          // ignore
+        }
+      }
+      cleanupHardware();
+      activeChunksRef.current = [];
+      segmentsRef.current = [];
+      baseDurationMsRef.current = 0;
+      setElapsedMs(0);
+      setStatusSync("idle");
+    };
+
     mountedRef.current = true;
     window.addEventListener("pagehide", flushOnHide);
+    window.addEventListener(VAULT_LOCKED_EVENT, wipeOnVaultLock);
     return () => {
       mountedRef.current = false;
       recordingRequestIdRef.current += 1;
       isStartingRef.current = false;
       window.removeEventListener("pagehide", flushOnHide);
+      window.removeEventListener(VAULT_LOCKED_EVENT, wipeOnVaultLock);
       flushOnHide();
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
         try {
@@ -320,7 +344,7 @@ export function useVoiceNoteRecorder({
       cleanupHardware();
       stopPreviewAudio();
     };
-  }, [cleanupHardware, persistSnapshotToIndexedDB, stopPreviewAudio]);
+  }, [cleanupHardware, persistSnapshotToIndexedDB, setStatusSync, stopPreviewAudio]);
 
   const startRecording = useCallback(async () => {
     // Strictly on-demand: only ever invoked from an explicit Mic button click.

@@ -1,7 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
-import type { Database } from "@/integrations/supabase/types";
 import {
   CompanionKeyMismatchError,
   decryptCompanionRequest,
@@ -9,6 +7,7 @@ import {
   type EncryptedCompanionEnvelope,
 } from "@/lib/companion-transport";
 import { getGroqVisionModels, markGroqModelUnavailable } from "@/lib/groq-models";
+import { authenticateApiRequest, type AuthGuardResult } from "@/lib/session-security";
 
 const ALLOWED_MIMES = ["image/jpeg", "image/png", "image/webp", "image/gif"] as const;
 
@@ -88,9 +87,6 @@ function getGroqVisionModelOverride(request?: Request): string {
   );
 }
 
-const MAX_OCR_TOKENS = 500;
-const verifiedOcrTokenCache = new Map<string, { userId: string; expiresAt: number }>();
-
 const MAX_OCR_NONCES = 500;
 const usedOcrNonces = new Map<string, number>();
 
@@ -111,40 +107,14 @@ function checkAndRecordOcrNonce(nonceKey: string): boolean {
   return true;
 }
 
-function cacheVerifiedOcrToken(token: string, userId: string, expiresAt: number) {
-  if (verifiedOcrTokenCache.size >= MAX_OCR_TOKENS) {
-    const now = Date.now();
-    for (const [k, val] of verifiedOcrTokenCache) {
-      if (val.expiresAt <= now || verifiedOcrTokenCache.size >= MAX_OCR_TOKENS) {
-        verifiedOcrTokenCache.delete(k);
-      }
-    }
-  }
-  verifiedOcrTokenCache.set(token, { userId, expiresAt });
-}
-
-async function authenticateAndExtractToken(
-  request: Request,
-): Promise<{ token: string; userId: string } | null> {
-  const authorization =
-    request.headers.get("authorization") || request.headers.get("Authorization");
-  if (!authorization?.startsWith("Bearer ")) return null;
-
-  const token = authorization.slice("Bearer ".length).trim();
-  if (!token) return null;
-
-  const now = Date.now();
-  const cached = verifiedOcrTokenCache.get(token);
-  if (cached && cached.expiresAt > now) {
-    return { token, userId: cached.userId };
-  }
-
+async function authenticateOcrRequest(request: Request): Promise<AuthGuardResult> {
   const url =
     readRuntimeEnv("SUPABASE_URL", request) ||
     readRuntimeEnv("VITE_SUPABASE_URL", request) ||
     (typeof process !== "undefined" ? process.env.SUPABASE_URL : "") ||
-    import.meta.env.VITE_SUPABASE_URL;
-  const key =
+    import.meta.env.VITE_SUPABASE_URL ||
+    "";
+  const anonKey =
     readRuntimeEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
     readRuntimeEnv("SUPABASE_ANON_KEY", request) ||
     readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
@@ -153,34 +123,10 @@ async function authenticateAndExtractToken(
       ? process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY
       : "") ||
     import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    import.meta.env.VITE_SUPABASE_ANON_KEY;
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    "";
 
-  if (!url || !key) {
-    // Fail closed when Supabase configuration is missing
-    return null;
-  }
-
-  try {
-    const client = createClient<Database>(url, key, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const { data, error } = await client.auth.getClaims(token);
-    const claimSub = typeof data?.claims?.sub === "string" ? data.claims.sub : "";
-    if (!error && claimSub) {
-      cacheVerifiedOcrToken(token, claimSub, now + 5 * 60 * 1000);
-      return { token, userId: claimSub };
-    }
-
-    const { data: userData, error: userError } = await client.auth.getUser(token);
-    const uid = userData?.user?.id || "";
-    if (!userError && uid) {
-      cacheVerifiedOcrToken(token, uid, now + 5 * 60 * 1000);
-      return { token, userId: uid };
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  return authenticateApiRequest(request, { url, anonKey });
 }
 
 const OCR_PROMPT = `Carefully transcribe all handwritten and printed text visible in this image with maximum accuracy.
@@ -282,16 +228,23 @@ export const Route = createFileRoute("/api/handwriting-ocr")({
     handlers: {
       POST: async ({ request }) => {
         try {
-          const auth = await authenticateAndExtractToken(request);
-          if (!auth) {
+          const authGuard = await authenticateOcrRequest(request);
+          if (!authGuard.ok) {
             return new Response(
-              JSON.stringify({ error: "Please sign in to transcribe handwriting." }),
+              JSON.stringify({
+                error: authGuard.error || "Please sign in to transcribe handwriting.",
+                code: authGuard.code,
+              }),
               {
-                status: 401,
-                headers: SECURITY_HEADERS,
+                status: authGuard.status,
+                headers: {
+                  ...SECURITY_HEADERS,
+                  "X-PV-Session-Error": authGuard.code,
+                },
               },
             );
           }
+          const auth = authGuard.session;
 
           if (!checkOcrRateLimit(auth.userId)) {
             return new Response(

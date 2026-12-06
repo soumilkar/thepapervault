@@ -14,7 +14,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useVault } from "@/lib/vault";
+import { useVault, VAULT_LOCKED_EVENT } from "@/lib/vault";
 import { runVaultMigration } from "@/lib/vault-migrate";
 import { markFirstTimeSignup } from "@/components/WelcomeTour";
 import {
@@ -102,6 +102,30 @@ export function VaultGate({
       setGateSqAnswers(["", "", ""]);
     }
   }, [status, lockoutStatus?.needsSecurityQuestionsInGate]);
+
+  // Wipe all sensitive form inputs, security answers, and recovery key banners on vault lock
+  useEffect(() => {
+    const wipeSensitiveGateState = () => {
+      setPassphrase("");
+      setConfirm("");
+      setRecoveryCodeInput("");
+      setResetConfirmationText("");
+      setNewlyIssuedRecoveryKey(null);
+      setCopiedKey(false);
+      setSqAnswers(["", "", ""]);
+      setSqVerified(false);
+      setGateSqAnswers(["", "", ""]);
+      setView("unlock");
+    };
+    if (status === "locked") {
+      wipeSensitiveGateState();
+    }
+    if (typeof window === "undefined") return;
+    window.addEventListener(VAULT_LOCKED_EVENT, wipeSensitiveGateState);
+    return () => {
+      window.removeEventListener(VAULT_LOCKED_EVENT, wipeSensitiveGateState);
+    };
+  }, [status]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

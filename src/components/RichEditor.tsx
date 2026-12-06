@@ -20,19 +20,39 @@ function escapeHtml(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
+function hasControlChars(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function sanitizeLinkUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || hasControlChars(trimmed)) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    return parsed.href.replace(/"/g, "%22").replace(/'/g, "%27");
+  } catch {
+    return "";
+  }
+}
+
 function sanitizeUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
-  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("blob:")) {
+  if (trimmed.startsWith("blob:")) {
     return trimmed.replace(/"/g, "%22").replace(/'/g, "%27");
   }
-  return "";
+  return sanitizeLinkUrl(trimmed);
 }
 
 function formatInlineMarkdownToHtml(raw: string): string {
   let s = escapeHtml(raw);
   // Markdown links: [label](url)
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)"']+)\)/gi, (_m, label, url) => {
-    const safeUrl = sanitizeUrl(url);
+    const safeUrl = sanitizeLinkUrl(url);
     if (!safeUrl) return label;
     return `<a href="${safeUrl}" target="_blank" rel="noreferrer noopener">${label}</a>`;
   });
@@ -512,19 +532,26 @@ export function RichEditor({
   const handleInsertLink = useCallback(() => {
     const rawUrl = linkUrl.trim();
     if (!rawUrl) return;
+    const safeLink = sanitizeLinkUrl(rawUrl);
+    if (!safeLink) {
+      setLinkUrl("");
+      setLinkText("");
+      setLinkPromptOpen(false);
+      return;
+    }
     const el = editorRef.current;
     if (!el) return;
     restoreSelection();
 
-    if (isImageUrl(rawUrl)) {
-      document.execCommand("insertHTML", false, `${buildImageBlockHtml(rawUrl)}<p><br></p>`);
+    if (isImageUrl(safeLink)) {
+      document.execCommand("insertHTML", false, `${buildImageBlockHtml(safeLink)}<p><br></p>`);
     } else {
-      const label = escapeHtml(linkText.trim() || rawUrl);
-      const safeHref = escapeHtml(rawUrl);
+      const label = escapeHtml(linkText.trim() || safeLink);
+      const safeHref = escapeHtml(safeLink);
       document.execCommand(
         "insertHTML",
         false,
-        `<a href="${safeHref}" target="_blank" rel="noreferrer">${label}</a>&nbsp;`,
+        `<a href="${safeHref}" target="_blank" rel="noreferrer noopener">${label}</a>&nbsp;`,
       );
     }
 
@@ -676,10 +703,16 @@ export function RichEditor({
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
-    const pastedText = e.clipboardData.getData("text/plain").trim();
-    if (pastedText && isImageUrl(pastedText)) {
-      e.preventDefault();
-      document.execCommand("insertHTML", false, `${buildImageBlockHtml(pastedText)}<p><br></p>`);
+    const rawPlain = e.clipboardData.getData("text/plain");
+    const trimmed = rawPlain.trim();
+    e.preventDefault();
+    if (trimmed && isImageUrl(trimmed)) {
+      document.execCommand("insertHTML", false, `${buildImageBlockHtml(trimmed)}<p><br></p>`);
+      emitChange();
+      return;
+    }
+    if (rawPlain) {
+      document.execCommand("insertText", false, rawPlain);
       emitChange();
     }
   };

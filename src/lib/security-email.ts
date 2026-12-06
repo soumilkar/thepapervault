@@ -6,6 +6,35 @@ export type LockoutEmailDispatchResult = {
   method: "resend" | "webhook" | "supabase_auth" | "none";
 };
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function resolveSafeAppOrigin(request: Request): string {
+  const configured = readServerEnv("APP_PUBLIC_URL", request);
+  const candidates = [configured, request.url];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    try {
+      const parsed = new URL(cand);
+      if (
+        parsed.protocol === "https:" ||
+        (parsed.protocol === "http:" && parsed.hostname === "localhost")
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return "https://thepapervault.vercel.app";
+}
+
 function buildLockoutEmailContent(params: {
   toEmail: string;
   lockDurationMs: number;
@@ -18,6 +47,12 @@ function buildLockoutEmailContent(params: {
   const safeAppUrl = params.appOrigin
     ? `${params.appOrigin}/auth`
     : "https://thepapervault.vercel.app/auth";
+
+  const safeEmailHtml = escapeHtml(params.toEmail);
+  const safeDurationHtml = escapeHtml(durationLabel);
+  const safeUnlockHtml = escapeHtml(unlockIso);
+  const safeCountHtml = escapeHtml(String(params.lockoutCount));
+  const safeAppUrlHtml = escapeHtml(safeAppUrl);
 
   const subject = `Security Alert: Your PaperVault was locked for ${durationLabel}`;
 
@@ -48,23 +83,23 @@ function buildLockoutEmailContent(params: {
         The PaperVault · Security Alert
       </p>
       <h1 style="margin:0 0 14px; font-size:24px; color:#2f2419;">
-        Your Vault Has Been Locked for ${durationLabel}
+        Your Vault Has Been Locked for ${safeDurationHtml}
       </h1>
       <p style="margin:0 0 16px; font-size:15px; line-height:1.6; font-family:system-ui, sans-serif; color:#4b3c2d;">
-        We detected repeated incorrect passphrase attempts on your account (<strong>${params.toEmail}</strong>). For your protection, you were signed out and your vault has been locked.
+        We detected repeated incorrect passphrase attempts on your account (<strong>${safeEmailHtml}</strong>). For your protection, you were signed out and your vault has been locked.
       </p>
       <div style="background:#f6efe4; border:1px solid #e4d9c8; border-radius:10px; padding:14px 16px; margin-bottom:18px; font-family:system-ui, sans-serif; font-size:14px; color:#3d2e20;">
-        <div><strong>Lockout Tier:</strong> Attempt #${params.lockoutCount}</div>
-        <div style="margin-top:4px;"><strong>Duration:</strong> ${durationLabel}</div>
-        <div style="margin-top:4px;"><strong>Unlocks At:</strong> ${unlockIso}</div>
+        <div><strong>Lockout Tier:</strong> Attempt #${safeCountHtml}</div>
+        <div style="margin-top:4px;"><strong>Duration:</strong> ${safeDurationHtml}</div>
+        <div style="margin-top:4px;"><strong>Unlocks At:</strong> ${safeUnlockHtml}</div>
       </div>
       <p style="margin:0 0 10px; font-size:14px; line-height:1.6; font-family:system-ui, sans-serif; color:#4b3c2d;">
         <strong>If this wasn&apos;t you:</strong> Change your login password immediately and verify your security questions.
       </p>
       <p style="margin:0 0 20px; font-size:14px; line-height:1.6; font-family:system-ui, sans-serif; color:#4b3c2d;">
-        <strong>If you forgot your passphrase:</strong> Once the ${durationLabel} lockout expires, sign in and use <em>Forgot passphrase?</em> with your Security Questions and Recovery Key.
+        <strong>If you forgot your passphrase:</strong> Once the ${safeDurationHtml} lockout expires, sign in and use <em>Forgot passphrase?</em> with your Security Questions and Recovery Key.
       </p>
-      <a href="${safeAppUrl}" style="display:inline-block; background:#3f2d20; color:#fffdf9; text-decoration:none; padding:10px 18px; border-radius:8px; font-family:system-ui, sans-serif; font-size:14px; font-weight:600;">
+      <a href="${safeAppUrlHtml}" style="display:inline-block; background:#3f2d20; color:#fffdf9; text-decoration:none; padding:10px 18px; border-radius:8px; font-family:system-ui, sans-serif; font-size:14px; font-weight:600;">
         Open The PaperVault
       </a>
     </div>
@@ -87,12 +122,7 @@ export async function sendVaultLockoutEmail(params: {
     return { sent: false, method: "none" };
   }
 
-  let appOrigin = "";
-  try {
-    appOrigin = new URL(params.request.url).origin;
-  } catch {
-    appOrigin = "";
-  }
+  const appOrigin = resolveSafeAppOrigin(params.request);
 
   const content = buildLockoutEmailContent({
     toEmail: cleanEmail,

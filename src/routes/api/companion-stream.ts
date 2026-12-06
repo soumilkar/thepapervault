@@ -1,7 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
-import type { Database } from "@/integrations/supabase/types";
 import {
   CompanionKeyMismatchError,
   decryptCompanionRequest,
@@ -10,6 +8,7 @@ import {
   type EncryptedCompanionEnvelope,
 } from "@/lib/companion-transport";
 import { getGroqChatModels, markGroqModelUnavailable } from "@/lib/groq-models";
+import { authenticateApiRequest, type AuthGuardResult } from "@/lib/session-security";
 
 const MessageSchema = z.object({
   role: z.enum(["user", "assistant"]),
@@ -127,9 +126,6 @@ ${context || "(no entries shared yet)"}
 === END USER WRITINGS DATA ===`;
 }
 
-const MAX_COMPANION_TOKENS = 500;
-const verifiedCompanionTokenCache = new Map<string, { userId: string; expiresAt: number }>();
-
 const MAX_REPLAY_NONCES = 1000;
 const usedCompanionNonces = new Map<string, number>();
 
@@ -150,40 +146,14 @@ function checkAndRecordReplayNonce(nonceKey: string): boolean {
   return true;
 }
 
-function cacheVerifiedCompanionToken(token: string, userId: string, expiresAt: number) {
-  if (verifiedCompanionTokenCache.size >= MAX_COMPANION_TOKENS) {
-    const now = Date.now();
-    for (const [k, val] of verifiedCompanionTokenCache) {
-      if (val.expiresAt <= now || verifiedCompanionTokenCache.size >= MAX_COMPANION_TOKENS) {
-        verifiedCompanionTokenCache.delete(k);
-      }
-    }
-  }
-  verifiedCompanionTokenCache.set(token, { userId, expiresAt });
-}
-
-async function authenticateAndExtractToken(
-  request: Request,
-): Promise<{ token: string; userId: string } | null> {
-  const authorization =
-    request.headers.get("authorization") || request.headers.get("Authorization");
-  if (!authorization?.startsWith("Bearer ")) return null;
-
-  const token = authorization.slice("Bearer ".length).trim();
-  if (!token) return null;
-
-  const now = Date.now();
-  const cached = verifiedCompanionTokenCache.get(token);
-  if (cached && cached.expiresAt > now) {
-    return { token, userId: cached.userId };
-  }
-
+async function authenticateCompanionRequest(request: Request): Promise<AuthGuardResult> {
   const url =
     readRuntimeEnv("SUPABASE_URL", request) ||
     readRuntimeEnv("VITE_SUPABASE_URL", request) ||
     (typeof process !== "undefined" ? process.env.SUPABASE_URL : "") ||
-    import.meta.env.VITE_SUPABASE_URL;
-  const key =
+    import.meta.env.VITE_SUPABASE_URL ||
+    "";
+  const anonKey =
     readRuntimeEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
     readRuntimeEnv("SUPABASE_ANON_KEY", request) ||
     readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
@@ -192,34 +162,10 @@ async function authenticateAndExtractToken(
       ? process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY
       : "") ||
     import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    import.meta.env.VITE_SUPABASE_ANON_KEY;
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    "";
 
-  if (!url || !key) {
-    // Fail closed: never allow unauthenticated access when Supabase config is missing
-    return null;
-  }
-
-  try {
-    const client = createClient<Database>(url, key, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const { data, error } = await client.auth.getClaims(token);
-    const claimSub = typeof data?.claims?.sub === "string" ? data.claims.sub : "";
-    if (!error && claimSub) {
-      cacheVerifiedCompanionToken(token, claimSub, now + 5 * 60 * 1000);
-      return { token, userId: claimSub };
-    }
-
-    const { data: userData, error: userError } = await client.auth.getUser(token);
-    const uid = userData?.user?.id || "";
-    if (!userError && uid) {
-      cacheVerifiedCompanionToken(token, uid, now + 5 * 60 * 1000);
-      return { token, userId: uid };
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  return authenticateApiRequest(request, { url, anonKey });
 }
 
 function streamGroqResponse(
@@ -379,13 +325,17 @@ export const Route = createFileRoute("/api/companion-stream")({
       },
       POST: async ({ request }) => {
         try {
-          const auth = await authenticateAndExtractToken(request);
-          if (!auth) {
-            return new Response("Please sign in again to continue", {
-              status: 401,
-              headers: SECURITY_HEADERS,
+          const authGuard = await authenticateCompanionRequest(request);
+          if (!authGuard.ok) {
+            return new Response(authGuard.error || "Please sign in again to continue", {
+              status: authGuard.status,
+              headers: {
+                ...SECURITY_HEADERS,
+                "X-PV-Session-Error": authGuard.code,
+              },
             });
           }
+          const auth = authGuard.session;
 
           if (!checkCompanionRateLimit(auth.userId)) {
             return new Response("Too many requests. Please wait a moment before sending again.", {

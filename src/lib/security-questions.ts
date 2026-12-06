@@ -9,6 +9,7 @@ import {
 } from "@/lib/crypto";
 import { supabase } from "@/integrations/supabase/client";
 import { getFreshAccessToken } from "@/lib/offline-supabase";
+import { boundApiFetch } from "@/lib/session-binding";
 
 export type SecurityQuestionOption = {
   id: string;
@@ -556,7 +557,7 @@ export async function saveSecurityQuestionsToServer(
     return;
   }
 
-  const res = await fetch(`/api/storage-proxy?action=security-questions-save`, {
+  const res = await boundApiFetch(`/api/storage-proxy?action=security-questions-save`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -597,7 +598,7 @@ export async function deleteSecurityQuestionsFromServer(userId: string): Promise
 
   const token = await getFreshAccessToken();
   if (token) {
-    const res = await fetch(`/api/storage-proxy?action=security-questions-delete`, {
+    const res = await boundApiFetch(`/api/storage-proxy?action=security-questions-delete`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -648,15 +649,18 @@ export async function fetchUserSecurityQuestions(
   try {
     const token = await getFreshAccessToken();
     if (token) {
-      const res = await fetch(`/api/storage-proxy?action=security-questions-get&_t=${Date.now()}`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
+      const res = await boundApiFetch(
+        `/api/storage-proxy?action=security-questions-get&_t=${Date.now()}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({}),
+          cache: "no-store",
         },
-        body: JSON.stringify({}),
-        cache: "no-store",
-      });
+      );
       if (res.ok) {
         const data = (await res.json()) as {
           configured?: boolean;
@@ -690,7 +694,7 @@ export async function verifyAuthedSecurityQuestionsOnServer(
   if (!token) {
     throw new Error("Your session expired. Please sign in again.");
   }
-  const res = await fetch(`/api/storage-proxy?action=security-questions-verify-authed`, {
+  const res = await boundApiFetch(`/api/storage-proxy?action=security-questions-verify-authed`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
