@@ -6,6 +6,7 @@
 
 import { getBrowserNow } from "@/lib/browser-time";
 import { boundApiFetch } from "@/lib/session-binding";
+import { createSupabaseOpaqueKeySafeFetch } from "@/lib/supabase-fetch";
 
 const DB_NAME = "papervault_offline_v1";
 const DB_VERSION = 1;
@@ -1035,10 +1036,12 @@ export function getCachedAuthSession(): Record<string, unknown> | null {
   return null;
 }
 
-const nativeFetch: typeof fetch =
+const rawNativeFetch: typeof fetch =
   typeof globalThis.fetch === "function"
     ? globalThis.fetch.bind(globalThis)
     : ((() => Promise.reject(new Error("fetch unavailable"))) as unknown as typeof fetch);
+
+const nativeFetch: typeof fetch = createSupabaseOpaqueKeySafeFetch(rawNativeFetch);
 
 async function quickFetch(
   input: RequestInfo | URL,

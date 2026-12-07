@@ -11,6 +11,7 @@
 
 import { createClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
+import { cleanSupabaseEnvValue, createSupabaseOpaqueKeySafeFetch } from "@/lib/supabase-fetch";
 
 const MAX_TOKEN_CACHE_ENTRIES = 600;
 const MAX_TOKEN_CACHE_TTL_MS = 60 * 1000; // Max 60s (never exceeds JWT exp)
@@ -566,7 +567,9 @@ export async function authenticateApiRequest(
     email = cached.email;
     claims = cached.claims;
   } else {
-    if (!supabaseConfig.url || !supabaseConfig.anonKey) {
+    const cleanUrl = cleanSupabaseEnvValue(supabaseConfig.url);
+    const cleanAnonKey = cleanSupabaseEnvValue(supabaseConfig.anonKey);
+    if (!cleanUrl || !cleanAnonKey) {
       return {
         ok: false,
         status: 401,
@@ -576,8 +579,9 @@ export async function authenticateApiRequest(
     }
 
     try {
-      const client = createClient<Database>(supabaseConfig.url, supabaseConfig.anonKey, {
+      const client = createClient<Database>(cleanUrl, cleanAnonKey, {
         auth: { persistSession: false, autoRefreshToken: false },
+        global: { fetch: createSupabaseOpaqueKeySafeFetch() },
       });
 
       const { data: claimData, error: claimErr } = await client.auth.getClaims(token);

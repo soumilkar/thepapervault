@@ -8,6 +8,7 @@
 import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 import { sha3_512 } from "@noble/hashes/sha3.js";
 import { boundApiFetch } from "@/lib/session-binding";
+import { cleanSupabaseEnvValue } from "@/lib/supabase-fetch";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -90,8 +91,109 @@ function randomBytes(n: number): Uint8Array {
 }
 
 // ============================================================================
+// Pure-BigInt NIST P-256 base-point scalar multiplication (zero external deps)
+// Used only on the server to derive a deterministic, 6-hour rotating non-extractable
+// ECDH P-256 identity across stateless serverless instances & API routes.
+// ============================================================================
+const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+const P256_GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n;
+const P256_GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n;
+
+function modP(a: bigint): bigint {
+  const r = a % P256_P;
+  return r >= 0n ? r : r + P256_P;
+}
+
+function powModP(base: bigint, exp: bigint): bigint {
+  let result = 1n;
+  let b = modP(base);
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % P256_P;
+    b = (b * b) % P256_P;
+    e >>= 1n;
+  }
+  return result;
+}
+
+function invModP(a: bigint): bigint {
+  return powModP(a, P256_P - 2n);
+}
+
+type AffinePoint = { x: bigint; y: bigint } | null;
+
+function p256Double(pt: AffinePoint): AffinePoint {
+  if (!pt || pt.y === 0n) return null;
+  // lambda = (3x^2 - 3) / (2y) mod p
+  const num = modP(3n * pt.x * pt.x - 3n);
+  const den = invModP(modP(2n * pt.y));
+  const lambda = modP(num * den);
+  const x3 = modP(lambda * lambda - 2n * pt.x);
+  const y3 = modP(lambda * (pt.x - x3) - pt.y);
+  return { x: x3, y: y3 };
+}
+
+function p256Add(p1: AffinePoint, p2: AffinePoint): AffinePoint {
+  if (!p1) return p2;
+  if (!p2) return p1;
+  if (p1.x === p2.x) {
+    if (p1.y === p2.y) return p256Double(p1);
+    return null;
+  }
+  const lambda = modP((p2.y - p1.y) * invModP(modP(p2.x - p1.x)));
+  const x3 = modP(lambda * lambda - p1.x - p2.x);
+  const y3 = modP(lambda * (p1.x - x3) - p1.y);
+  return { x: x3, y: y3 };
+}
+
+function p256ScalarMultBase(scalar: bigint): { x: bigint; y: bigint } {
+  let result: AffinePoint = null;
+  let addend: AffinePoint = { x: P256_GX, y: P256_GY };
+  let k = scalar;
+  while (k > 0n) {
+    if (k & 1n) result = p256Add(result, addend);
+    addend = p256Double(addend);
+    k >>= 1n;
+  }
+  if (!result) {
+    throw new Error("Invalid P-256 scalar");
+  }
+  return result;
+}
+
+function bytesToBigInt(bytes: Uint8Array): bigint {
+  let out = 0n;
+  for (let i = 0; i < bytes.length; i++) {
+    out = (out << 8n) | BigInt(bytes[i]);
+  }
+  return out;
+}
+
+function bigIntToFixed32Bytes(v: bigint): Uint8Array {
+  const out = new Uint8Array(32);
+  let cur = v;
+  for (let i = 31; i >= 0; i--) {
+    out[i] = Number(cur & 0xffn);
+    cur >>= 8n;
+  }
+  return out;
+}
+
+function bytesToB64Url(bytes: Uint8Array): string {
+  return bytesToB64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+// ============================================================================
 // Server-side Hybrid Identity: ML-KEM-1024 + non-extractable ECDH P-256
-// Private keys live strictly in RAM and never leave the process.
+//
+// In serverless / multi-route deployments (Vercel, Cloudflare Workers, etc.),
+// `/api/companion-stream`, `/api/voice-transcribe`, and `/api/handwriting-ocr`
+// run in separate isolates. When a server secret is present in the runtime env,
+// all routes deterministically derive the SAME 6-hour rotating ML-KEM-1024 +
+// ECDH P-256 keypair (with seamless rollover accepting both current and previous
+// epochs), eliminating cross-instance 409 key-mismatch failures while keeping
+// private keys strictly in RAM and non-extractable.
 // ============================================================================
 interface ServerHybridIdentity {
   kid: string;
@@ -101,11 +203,138 @@ interface ServerHybridIdentity {
   pqSecretKey: Uint8Array;
 }
 
-let serverIdentityPromise: Promise<ServerHybridIdentity> | null = null;
+type RuntimeEnvRequest = Request & {
+  runtime?: {
+    cloudflare?: {
+      env?: Record<string, unknown>;
+    };
+  };
+};
 
-async function getServerIdentity(): Promise<ServerHybridIdentity> {
-  if (!serverIdentityPromise) {
-    serverIdentityPromise = (async () => {
+const SERVER_KEY_EPOCH_MS = 6 * 60 * 60 * 1000; // Rotate deterministic transport keypair every 6 hours
+const MAX_CACHED_EPOCH_IDENTITIES = 8;
+
+const deterministicIdentityCache = new Map<string, Promise<ServerHybridIdentity>>();
+let ephemeralIdentityPromise: Promise<ServerHybridIdentity> | null = null;
+
+function readTransportEnv(key: string, request?: Request): string {
+  const reqEnv = (request as RuntimeEnvRequest | undefined)?.runtime?.cloudflare?.env;
+  if (reqEnv && typeof reqEnv[key] === "string" && reqEnv[key]) {
+    return cleanSupabaseEnvValue(reqEnv[key] as string);
+  }
+  const globalEnv = (globalThis as { __env__?: Record<string, unknown> }).__env__;
+  if (globalEnv && typeof globalEnv[key] === "string" && globalEnv[key]) {
+    return cleanSupabaseEnvValue(globalEnv[key] as string);
+  }
+  if (typeof process !== "undefined" && process.env) {
+    const val = process.env[key];
+    if (typeof val === "string" && val.trim()) {
+      return cleanSupabaseEnvValue(val);
+    }
+  }
+  return "";
+}
+
+function resolveServerTransportSecret(request?: Request): string {
+  return (
+    readTransportEnv("PROXY_SIGNING_SECRET", request) ||
+    readTransportEnv("SUPABASE_SECRET_KEY", request) ||
+    readTransportEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
+    readTransportEnv("GROQ_API_KEY", request) ||
+    readTransportEnv("B2_APPLICATION_KEY", request) ||
+    ""
+  );
+}
+
+async function deriveDeterministicServerIdentity(
+  secret: string,
+  epoch: number,
+): Promise<ServerHybridIdentity> {
+  // 1. Deterministic ML-KEM-1024 keypair from domain-separated SHA3-512 (64-byte seed)
+  const pqSeed = sha3_512(enc.encode(`papervault-pq-transport:mlkem1024:v3:${epoch}:${secret}`));
+  let pqKp: { publicKey: Uint8Array; secretKey: Uint8Array };
+  try {
+    pqKp = ml_kem1024.keygen(pqSeed);
+  } finally {
+    pqSeed.fill(0);
+  }
+
+  // 2. Deterministic ECDH P-256 keypair from independent domain-separated SHA3-512
+  const ecSeed = sha3_512(enc.encode(`papervault-pq-transport:ecdh-p256:v3:${epoch}:${secret}`));
+  let dBytes: Uint8Array;
+  let xBytes: Uint8Array;
+  let yBytes: Uint8Array;
+  try {
+    const scalar = (bytesToBigInt(ecSeed) % (P256_N - 1n)) + 1n;
+    const pubPt = p256ScalarMultBase(scalar);
+    dBytes = bigIntToFixed32Bytes(scalar);
+    xBytes = bigIntToFixed32Bytes(pubPt.x);
+    yBytes = bigIntToFixed32Bytes(pubPt.y);
+  } finally {
+    ecSeed.fill(0);
+  }
+
+  let ecdhPrivateKey: CryptoKey;
+  try {
+    ecdhPrivateKey = await globalThis.crypto.subtle.importKey(
+      "jwk",
+      {
+        kty: "EC",
+        crv: "P-256",
+        d: bytesToB64Url(dBytes),
+        x: bytesToB64Url(xBytes),
+        y: bytesToB64Url(yBytes),
+      },
+      { name: "ECDH", namedCurve: "P-256" },
+      false, // non-extractable private key
+      ["deriveBits"],
+    );
+  } finally {
+    dBytes.fill(0);
+  }
+
+  const rawEcdhPub = new Uint8Array(65);
+  rawEcdhPub[0] = 0x04;
+  rawEcdhPub.set(xBytes, 1);
+  rawEcdhPub.set(yBytes, 33);
+
+  const idHash = sha3_512(concatBytes(pqKp.publicKey, rawEcdhPub));
+  const kid = bytesToHex(idHash.slice(0, 8));
+
+  return {
+    kid,
+    pubB64: bytesToB64(rawEcdhPub),
+    pqPubB64: bytesToB64(pqKp.publicKey),
+    ecdhPrivateKey,
+    pqSecretKey: pqKp.secretKey,
+  };
+}
+
+async function getDeterministicIdentityForEpoch(
+  secret: string,
+  epoch: number,
+): Promise<ServerHybridIdentity> {
+  const secretTag = bytesToHex(sha3_512(enc.encode(secret)).slice(0, 8));
+  const cacheKey = `${secretTag}:${epoch}`;
+  const cached = deterministicIdentityCache.get(cacheKey);
+  if (cached) return cached;
+
+  if (deterministicIdentityCache.size >= MAX_CACHED_EPOCH_IDENTITIES) {
+    const oldestKey = deterministicIdentityCache.keys().next().value;
+    if (oldestKey) deterministicIdentityCache.delete(oldestKey);
+  }
+
+  const promise = deriveDeterministicServerIdentity(secret, epoch).catch((err) => {
+    deterministicIdentityCache.delete(cacheKey);
+    throw err;
+  });
+  deterministicIdentityCache.set(cacheKey, promise);
+  return promise;
+}
+
+async function getEphemeralServerIdentity(): Promise<ServerHybridIdentity> {
+  if (!ephemeralIdentityPromise) {
+    ephemeralIdentityPromise = (async () => {
       const [ecdhKp, pqKp] = await Promise.all([
         globalThis.crypto.subtle.generateKey(
           { name: "ECDH", namedCurve: "P-256" },
@@ -128,11 +357,57 @@ async function getServerIdentity(): Promise<ServerHybridIdentity> {
       };
     })();
   }
-  return serverIdentityPromise;
+  return ephemeralIdentityPromise;
 }
 
-export async function getServerTransportPublicKey(): Promise<ServerTransportPublicKeyResponse> {
-  const id = await getServerIdentity();
+async function getServerIdentity(request?: Request): Promise<ServerHybridIdentity> {
+  const secret = resolveServerTransportSecret(request);
+  if (secret) {
+    const currentEpoch = Math.floor(Date.now() / SERVER_KEY_EPOCH_MS);
+    return getDeterministicIdentityForEpoch(secret, currentEpoch);
+  }
+  return getEphemeralServerIdentity();
+}
+
+async function resolveServerIdentityForKid(
+  kid: string,
+  request?: Request,
+): Promise<ServerHybridIdentity | null> {
+  const secret = resolveServerTransportSecret(request);
+  if (secret) {
+    const currentEpoch = Math.floor(Date.now() / SERVER_KEY_EPOCH_MS);
+    const current = await getDeterministicIdentityForEpoch(secret, currentEpoch);
+    if (current.kid === kid) return current;
+    // Allow seamless decryption across 6-hour rotation boundary
+    if (currentEpoch > 0) {
+      const previous = await getDeterministicIdentityForEpoch(secret, currentEpoch - 1);
+      if (previous.kid === kid) return previous;
+    }
+    return null;
+  }
+  const eph = await getEphemeralServerIdentity();
+  return eph.kid === kid ? eph : null;
+}
+
+/** @internal Exposed for unit-testing deterministic cross-instance key derivation. */
+export async function deriveServerTransportIdentityForTest(
+  secret: string,
+  epoch: number,
+): Promise<ServerTransportPublicKeyResponse> {
+  const id = await deriveDeterministicServerIdentity(secret, epoch);
+  return {
+    v: 3,
+    alg: PQ_TRANSPORT_ALGORITHM,
+    kid: id.kid,
+    pub: id.pubB64,
+    pqPub: id.pqPubB64,
+  };
+}
+
+export async function getServerTransportPublicKey(
+  request?: Request,
+): Promise<ServerTransportPublicKeyResponse> {
+  const id = await getServerIdentity(request);
   return {
     v: 3,
     alg: PQ_TRANSPORT_ALGORITHM,
@@ -152,15 +427,17 @@ export interface CachedServerPublicKey {
   pqPublicKey: Uint8Array;
 }
 
-let clientCachedServerKey: CachedServerPublicKey | null = null;
-let clientKeyFetchPromise: Promise<CachedServerPublicKey> | null = null;
+const clientCachedServerKeys = new Map<string, CachedServerPublicKey>();
+const clientKeyFetchPromises = new Map<string, Promise<CachedServerPublicKey>>();
 
 export function clearCachedServerKey(): void {
-  if (clientCachedServerKey?.pqPublicKey) {
-    clientCachedServerKey.pqPublicKey.fill(0);
+  for (const entry of clientCachedServerKeys.values()) {
+    if (entry.pqPublicKey) {
+      entry.pqPublicKey.fill(0);
+    }
   }
-  clientCachedServerKey = null;
-  clientKeyFetchPromise = null;
+  clientCachedServerKeys.clear();
+  clientKeyFetchPromises.clear();
 }
 
 export async function importServerTransportPublicKey(
@@ -189,38 +466,52 @@ export async function importServerTransportPublicKey(
   };
 }
 
-async function fetchServerPublicKey(forceRefresh = false): Promise<CachedServerPublicKey> {
-  if (clientCachedServerKey && !forceRefresh) {
-    return clientCachedServerKey;
+async function fetchServerPublicKey(
+  forceRefresh = false,
+  endpointUrl = "/api/companion-stream",
+): Promise<CachedServerPublicKey> {
+  const cacheKey = endpointUrl || "/api/companion-stream";
+  const cached = clientCachedServerKeys.get(cacheKey);
+  if (cached && !forceRefresh) {
+    return cached;
   }
-  if (clientKeyFetchPromise && !forceRefresh) {
-    return clientKeyFetchPromise;
+  const inFlight = clientKeyFetchPromises.get(cacheKey);
+  if (inFlight && !forceRefresh) {
+    return inFlight;
   }
-  clientKeyFetchPromise = (async () => {
-    const res = await fetch("/api/companion-stream", {
+  const fetchPromise = (async () => {
+    let res = await fetch(cacheKey, {
       method: "GET",
       headers: { Accept: "application/json" },
       cache: "no-store",
     });
+    if (!res.ok && cacheKey !== "/api/companion-stream") {
+      res = await fetch("/api/companion-stream", {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+    }
     if (!res.ok) {
-      throw new Error("Could not establish post-quantum secure channel with Companion");
+      throw new Error("Could not establish post-quantum secure channel with server");
     }
     const data = (await res.json()) as Partial<ServerTransportPublicKeyResponse>;
     const entry = await importServerTransportPublicKey(data);
-    clientCachedServerKey = entry;
+    clientCachedServerKeys.set(cacheKey, entry);
     return entry;
   })();
 
+  clientKeyFetchPromises.set(cacheKey, fetchPromise);
   try {
-    return await clientKeyFetchPromise;
+    return await fetchPromise;
   } finally {
-    clientKeyFetchPromise = null;
+    clientKeyFetchPromises.delete(cacheKey);
   }
 }
 
-export function prewarmCompanionTransportKey(): void {
+export function prewarmCompanionTransportKey(endpointUrl = "/api/companion-stream"): void {
   if (typeof navigator !== "undefined" && !navigator.onLine) return;
-  void fetchServerPublicKey(false).catch(() => {});
+  void fetchServerPublicKey(false, endpointUrl).catch(() => {});
 }
 
 function computeTranscriptHashHex(pqCtBytes: Uint8Array, epkBytes: Uint8Array): string {
@@ -352,8 +643,9 @@ export async function encryptCompanionRequest(
   accessToken: string,
   payload: unknown,
   forceRefreshServerKey = false,
+  endpointUrl = "/api/companion-stream",
 ): Promise<{ envelope: EncryptedCompanionEnvelope; transportKey: CryptoKey }> {
-  const serverKey = await fetchServerPublicKey(forceRefreshServerKey);
+  const serverKey = await fetchServerPublicKey(forceRefreshServerKey, endpointUrl);
   return encryptCompanionRequestWithServerKey(serverKey, accessToken, payload);
 }
 
@@ -366,7 +658,7 @@ export async function postEncryptedCompanionRequest(
   transportKey: CryptoKey;
   envelope: EncryptedCompanionEnvelope;
 }> {
-  let attempt = await encryptCompanionRequest(accessToken, payload, false);
+  let attempt = await encryptCompanionRequest(accessToken, payload, false, url);
   let response = await boundApiFetch(url, {
     method: "POST",
     headers: {
@@ -376,9 +668,9 @@ export async function postEncryptedCompanionRequest(
     body: JSON.stringify(attempt.envelope),
   });
 
-  // If the server rotated its ephemeral PQ+ECDH keypair, refresh once and retry transparently
+  // If the server rotated its ephemeral PQ+ECDH keypair, refresh once from the target endpoint and retry transparently
   if (response.status === 409 && response.headers.get("x-companion-key-mismatch") === "1") {
-    attempt = await encryptCompanionRequest(accessToken, payload, true);
+    attempt = await encryptCompanionRequest(accessToken, payload, true, url);
     response = await boundApiFetch(url, {
       method: "POST",
       headers: {
@@ -406,6 +698,7 @@ export class CompanionKeyMismatchError extends Error {
 export async function decryptCompanionRequest(
   accessToken: string,
   envelope: EncryptedCompanionEnvelope,
+  request?: Request,
 ): Promise<{ payload: unknown; transportKey: CryptoKey; ts: number }> {
   if (envelope.v !== 3) {
     throw new Error("Post-quantum transport protocol v3 is required");
@@ -419,8 +712,8 @@ export async function decryptCompanionRequest(
     throw new Error("Companion request timestamp expired or invalid");
   }
 
-  const serverIdentity = await getServerIdentity();
-  if (envelope.kid !== serverIdentity.kid) {
+  const serverIdentity = await resolveServerIdentityForKid(envelope.kid, request);
+  if (!serverIdentity) {
     throw new CompanionKeyMismatchError();
   }
 

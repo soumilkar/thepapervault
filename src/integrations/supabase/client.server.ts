@@ -4,11 +4,15 @@
 import { createClient } from "@supabase/supabase-js";
 import type { Database } from "./types";
 import { supabase } from "./client";
+import { cleanSupabaseEnvValue, createSupabaseOpaqueKeySafeFetch } from "@/lib/supabase-fetch";
 
 function createSupabaseAdminClient() {
-  const SUPABASE_URL = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-  const SUPABASE_SECRET_KEY =
-    process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const SUPABASE_URL = cleanSupabaseEnvValue(
+    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL,
+  );
+  const SUPABASE_SECRET_KEY = cleanSupabaseEnvValue(
+    process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY,
+  );
 
   if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) {
     console.warn(
@@ -22,6 +26,9 @@ function createSupabaseAdminClient() {
       storage: undefined,
       persistSession: false,
       autoRefreshToken: false,
+    },
+    global: {
+      fetch: createSupabaseOpaqueKeySafeFetch(),
     },
   });
 }

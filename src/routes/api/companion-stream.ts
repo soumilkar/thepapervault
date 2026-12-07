@@ -9,6 +9,7 @@ import {
 } from "@/lib/companion-transport";
 import { getGroqChatModels, markGroqModelUnavailable } from "@/lib/groq-models";
 import { authenticateApiRequest, type AuthGuardResult } from "@/lib/session-security";
+import { cleanSupabaseEnvValue } from "@/lib/supabase-fetch";
 
 const MessageSchema = z.object({
   role: z.enum(["user", "assistant"]),
@@ -145,23 +146,31 @@ function checkAndRecordReplayNonce(nonceKey: string): boolean {
 }
 
 async function authenticateCompanionRequest(request: Request): Promise<AuthGuardResult> {
-  const url =
+  const url = cleanSupabaseEnvValue(
     readRuntimeEnv("SUPABASE_URL", request) ||
-    readRuntimeEnv("VITE_SUPABASE_URL", request) ||
-    (typeof process !== "undefined" ? process.env.SUPABASE_URL : "") ||
-    import.meta.env.VITE_SUPABASE_URL ||
-    "";
-  const anonKey =
+      readRuntimeEnv("VITE_SUPABASE_URL", request) ||
+      (typeof process !== "undefined"
+        ? process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ""
+        : "") ||
+      import.meta.env.VITE_SUPABASE_URL ||
+      "",
+  );
+  const anonKey = cleanSupabaseEnvValue(
     readRuntimeEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
-    readRuntimeEnv("SUPABASE_ANON_KEY", request) ||
-    readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
-    readRuntimeEnv("VITE_SUPABASE_ANON_KEY", request) ||
-    (typeof process !== "undefined"
-      ? process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY
-      : "") ||
-    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    import.meta.env.VITE_SUPABASE_ANON_KEY ||
-    "";
+      readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
+      readRuntimeEnv("SUPABASE_ANON_KEY", request) ||
+      readRuntimeEnv("VITE_SUPABASE_ANON_KEY", request) ||
+      (typeof process !== "undefined"
+        ? process.env.SUPABASE_PUBLISHABLE_KEY ||
+          process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+          process.env.SUPABASE_ANON_KEY ||
+          process.env.VITE_SUPABASE_ANON_KEY ||
+          ""
+        : "") ||
+      import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      import.meta.env.VITE_SUPABASE_ANON_KEY ||
+      "",
+  );
 
   return authenticateApiRequest(request, { url, anonKey });
 }
@@ -311,8 +320,8 @@ const MAX_COMPANION_BODY_BYTES = 512 * 1024;
 export const Route = createFileRoute("/api/companion-stream")({
   server: {
     handlers: {
-      GET: async () => {
-        const pubInfo = await getServerTransportPublicKey();
+      GET: async ({ request }) => {
+        const pubInfo = await getServerTransportPublicKey(request);
         return new Response(JSON.stringify(pubInfo), {
           status: 200,
           headers: {
@@ -365,7 +374,7 @@ export const Route = createFileRoute("/api/companion-stream")({
           let unwrappedPayload: unknown;
           let encryptionCtx: { transportKey: CryptoKey; ts: number };
           try {
-            const decrypted = await decryptCompanionRequest(auth.token, env);
+            const decrypted = await decryptCompanionRequest(auth.token, env, request);
             unwrappedPayload = decrypted.payload;
             encryptionCtx = { transportKey: decrypted.transportKey, ts: decrypted.ts };
           } catch (err) {

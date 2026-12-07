@@ -4,10 +4,12 @@ import {
   CompanionKeyMismatchError,
   decryptCompanionRequest,
   encryptStreamChunk,
+  getServerTransportPublicKey,
   type EncryptedCompanionEnvelope,
 } from "@/lib/companion-transport";
 import { getGroqVisionModels, markGroqModelUnavailable } from "@/lib/groq-models";
 import { authenticateApiRequest, type AuthGuardResult } from "@/lib/session-security";
+import { cleanSupabaseEnvValue } from "@/lib/supabase-fetch";
 
 const ALLOWED_MIMES = ["image/jpeg", "image/png", "image/webp", "image/gif"] as const;
 
@@ -106,23 +108,31 @@ function checkAndRecordOcrNonce(nonceKey: string): boolean {
 }
 
 async function authenticateOcrRequest(request: Request): Promise<AuthGuardResult> {
-  const url =
+  const url = cleanSupabaseEnvValue(
     readRuntimeEnv("SUPABASE_URL", request) ||
-    readRuntimeEnv("VITE_SUPABASE_URL", request) ||
-    (typeof process !== "undefined" ? process.env.SUPABASE_URL : "") ||
-    import.meta.env.VITE_SUPABASE_URL ||
-    "";
-  const anonKey =
+      readRuntimeEnv("VITE_SUPABASE_URL", request) ||
+      (typeof process !== "undefined"
+        ? process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ""
+        : "") ||
+      import.meta.env.VITE_SUPABASE_URL ||
+      "",
+  );
+  const anonKey = cleanSupabaseEnvValue(
     readRuntimeEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
-    readRuntimeEnv("SUPABASE_ANON_KEY", request) ||
-    readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
-    readRuntimeEnv("VITE_SUPABASE_ANON_KEY", request) ||
-    (typeof process !== "undefined"
-      ? process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY
-      : "") ||
-    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    import.meta.env.VITE_SUPABASE_ANON_KEY ||
-    "";
+      readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
+      readRuntimeEnv("SUPABASE_ANON_KEY", request) ||
+      readRuntimeEnv("VITE_SUPABASE_ANON_KEY", request) ||
+      (typeof process !== "undefined"
+        ? process.env.SUPABASE_PUBLISHABLE_KEY ||
+          process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+          process.env.SUPABASE_ANON_KEY ||
+          process.env.VITE_SUPABASE_ANON_KEY ||
+          ""
+        : "") ||
+      import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      import.meta.env.VITE_SUPABASE_ANON_KEY ||
+      "",
+  );
 
   return authenticateApiRequest(request, { url, anonKey });
 }
@@ -224,6 +234,13 @@ const MAX_OCR_BODY_BYTES = 18 * 1024 * 1024;
 export const Route = createFileRoute("/api/handwriting-ocr")({
   server: {
     handlers: {
+      GET: async ({ request }) => {
+        const pubInfo = await getServerTransportPublicKey(request);
+        return new Response(JSON.stringify(pubInfo), {
+          status: 200,
+          headers: SECURITY_HEADERS,
+        });
+      },
       POST: async ({ request }) => {
         try {
           const authGuard = await authenticateOcrRequest(request);
@@ -282,7 +299,7 @@ export const Route = createFileRoute("/api/handwriting-ocr")({
           let unwrappedPayload: unknown;
           let encryptionCtx: { transportKey: CryptoKey; ts: number };
           try {
-            const decrypted = await decryptCompanionRequest(auth.token, env);
+            const decrypted = await decryptCompanionRequest(auth.token, env, request);
             unwrappedPayload = decrypted.payload;
             encryptionCtx = { transportKey: decrypted.transportKey, ts: decrypted.ts };
           } catch (err) {

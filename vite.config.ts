@@ -13,6 +13,7 @@ function suppressUseClientDirectiveWarnings(): Plugin {
   let resolvedSupabaseUrl = "";
   let resolvedSupabasePublishableKey = "";
   let resolvedSupabaseAnonKey = "";
+  let resolvedSupabaseSecretKey = "";
   let resolvedSupabaseServiceRoleKey = "";
   let resolvedB2Bucket = "";
   let resolvedB2Endpoint = "";
@@ -22,50 +23,64 @@ function suppressUseClientDirectiveWarnings(): Plugin {
   let resolvedResendFromEmail = "";
   let resolvedEmailWebhookUrl = "";
 
+  const cleanEnv = (v?: string) =>
+    typeof v === "string"
+      ? v
+          .trim()
+          .replace(/^["']+|["']+$/g, "")
+          .trim()
+      : "";
+
   return {
     name: "suppress-use-client-directives",
     config(_, { mode }) {
       const env = { ...loadEnv(mode, process.cwd(), ""), ...process.env };
-      resolvedSupabaseUrl = env.VITE_SUPABASE_URL || env.SUPABASE_URL || "";
-      resolvedSupabasePublishableKey =
+      resolvedSupabaseUrl = cleanEnv(env.VITE_SUPABASE_URL || env.SUPABASE_URL);
+      resolvedSupabasePublishableKey = cleanEnv(
         env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-        env.SUPABASE_PUBLISHABLE_KEY ||
+          env.SUPABASE_PUBLISHABLE_KEY ||
+          env.VITE_SUPABASE_ANON_KEY ||
+          env.SUPABASE_ANON_KEY,
+      );
+      resolvedSupabaseAnonKey = cleanEnv(
         env.VITE_SUPABASE_ANON_KEY ||
-        env.SUPABASE_ANON_KEY ||
-        "";
-      resolvedSupabaseAnonKey =
-        env.VITE_SUPABASE_ANON_KEY ||
-        env.SUPABASE_ANON_KEY ||
-        env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-        env.SUPABASE_PUBLISHABLE_KEY ||
-        "";
-      resolvedSupabaseServiceRoleKey =
-        env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-      resolvedGroqKey = env.GROQ_API_KEY || env.VITE_GROQ_API_KEY || "";
-      resolvedB2Bucket =
+          env.SUPABASE_ANON_KEY ||
+          env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+          env.SUPABASE_PUBLISHABLE_KEY,
+      );
+      resolvedSupabaseSecretKey = cleanEnv(
+        env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SECRET_KEY,
+      );
+      resolvedSupabaseServiceRoleKey = cleanEnv(
+        env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY,
+      );
+      resolvedGroqKey = cleanEnv(env.GROQ_API_KEY || env.VITE_GROQ_API_KEY);
+      resolvedB2Bucket = cleanEnv(
         env.B2_BUCKET_NAME ||
-        env.BACKBLAZE_BUCKET_NAME ||
-        env.VITE_B2_BUCKET_NAME ||
-        env.R2_BUCKET_NAME ||
-        "";
-      resolvedB2Endpoint = env.B2_ENDPOINT || env.BACKBLAZE_ENDPOINT || env.VITE_B2_ENDPOINT || "";
-      resolvedB2KeyId =
+          env.BACKBLAZE_BUCKET_NAME ||
+          env.VITE_B2_BUCKET_NAME ||
+          env.R2_BUCKET_NAME,
+      );
+      resolvedB2Endpoint = cleanEnv(
+        env.B2_ENDPOINT || env.BACKBLAZE_ENDPOINT || env.VITE_B2_ENDPOINT,
+      );
+      resolvedB2KeyId = cleanEnv(
         env.B2_KEY_ID ||
-        env.B2_ACCESS_KEY_ID ||
-        env.BACKBLAZE_KEY_ID ||
-        env.VITE_B2_KEY_ID ||
-        env.R2_ACCESS_KEY_ID ||
-        "";
-      resolvedB2AppKey =
+          env.B2_ACCESS_KEY_ID ||
+          env.BACKBLAZE_KEY_ID ||
+          env.VITE_B2_KEY_ID ||
+          env.R2_ACCESS_KEY_ID,
+      );
+      resolvedB2AppKey = cleanEnv(
         env.B2_APPLICATION_KEY ||
-        env.B2_SECRET_ACCESS_KEY ||
-        env.BACKBLAZE_APPLICATION_KEY ||
-        env.VITE_B2_APPLICATION_KEY ||
-        env.R2_SECRET_ACCESS_KEY ||
-        "";
-      resolvedResendApiKey = env.RESEND_API_KEY || process.env.RESEND_API_KEY || "";
-      resolvedResendFromEmail = env.RESEND_FROM_EMAIL || process.env.RESEND_FROM_EMAIL || "";
-      resolvedEmailWebhookUrl = env.EMAIL_WEBHOOK_URL || process.env.EMAIL_WEBHOOK_URL || "";
+          env.B2_SECRET_ACCESS_KEY ||
+          env.BACKBLAZE_APPLICATION_KEY ||
+          env.VITE_B2_APPLICATION_KEY ||
+          env.R2_SECRET_ACCESS_KEY,
+      );
+      resolvedResendApiKey = cleanEnv(env.RESEND_API_KEY || process.env.RESEND_API_KEY);
+      resolvedResendFromEmail = cleanEnv(env.RESEND_FROM_EMAIL || process.env.RESEND_FROM_EMAIL);
+      resolvedEmailWebhookUrl = cleanEnv(env.EMAIL_WEBHOOK_URL || process.env.EMAIL_WEBHOOK_URL);
 
       if (resolvedGroqKey && !process.env.GROQ_API_KEY) {
         process.env.GROQ_API_KEY = resolvedGroqKey;
@@ -78,6 +93,9 @@ function suppressUseClientDirectiveWarnings(): Plugin {
       }
       if (resolvedSupabaseAnonKey && !process.env.SUPABASE_ANON_KEY) {
         process.env.SUPABASE_ANON_KEY = resolvedSupabaseAnonKey;
+      }
+      if (resolvedSupabaseSecretKey && !process.env.SUPABASE_SECRET_KEY) {
+        process.env.SUPABASE_SECRET_KEY = resolvedSupabaseSecretKey;
       }
       if (resolvedSupabaseServiceRoleKey && !process.env.SUPABASE_SERVICE_ROLE_KEY) {
         process.env.SUPABASE_SERVICE_ROLE_KEY = resolvedSupabaseServiceRoleKey;
@@ -131,6 +149,10 @@ function suppressUseClientDirectiveWarnings(): Plugin {
         }
         if (resolvedSupabaseAnonKey) {
           serverDefines["process.env.SUPABASE_ANON_KEY"] = JSON.stringify(resolvedSupabaseAnonKey);
+        }
+        if (resolvedSupabaseSecretKey) {
+          serverDefines["process.env.SUPABASE_SECRET_KEY"] =
+            JSON.stringify(resolvedSupabaseSecretKey);
         }
         if (resolvedSupabaseServiceRoleKey) {
           serverDefines["process.env.SUPABASE_SERVICE_ROLE_KEY"] = JSON.stringify(

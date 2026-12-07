@@ -45,45 +45,49 @@ import {
   type VerifiedSessionContext,
 } from "@/lib/session-security";
 
+import { cleanSupabaseEnvValue, createSupabaseOpaqueKeySafeFetch } from "@/lib/supabase-fetch";
+
 function getSupabaseUrl(request: Request): string {
-  return (
+  return cleanSupabaseEnvValue(
     readServerEnv("SUPABASE_URL", request) ||
-    readServerEnv("VITE_SUPABASE_URL", request) ||
-    (typeof process !== "undefined"
-      ? process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ""
-      : "")
+      readServerEnv("VITE_SUPABASE_URL", request) ||
+      (typeof process !== "undefined"
+        ? process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ""
+        : ""),
   );
 }
 
 function getSupabaseSecretKey(request: Request): string {
-  return (
+  return cleanSupabaseEnvValue(
     readServerEnv("SUPABASE_SECRET_KEY", request) ||
-    readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
-    (typeof process !== "undefined"
-      ? process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || ""
-      : "")
+      readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
+      (typeof process !== "undefined"
+        ? process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || ""
+        : ""),
   );
 }
 
 function getSupabaseAnonOrServiceKey(request: Request): string {
-  return (
+  return cleanSupabaseEnvValue(
     readServerEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
-    readServerEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
-    readServerEnv("SUPABASE_ANON_KEY", request) ||
-    readServerEnv("VITE_SUPABASE_ANON_KEY", request) ||
-    readServerEnv("SUPABASE_SECRET_KEY", request) ||
-    readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
-    (typeof process !== "undefined"
-      ? process.env.SUPABASE_PUBLISHABLE_KEY ||
-        process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-        process.env.SUPABASE_ANON_KEY ||
-        process.env.VITE_SUPABASE_ANON_KEY ||
-        process.env.SUPABASE_SECRET_KEY ||
-        process.env.SUPABASE_SERVICE_ROLE_KEY ||
-        ""
-      : "")
+      readServerEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
+      readServerEnv("SUPABASE_ANON_KEY", request) ||
+      readServerEnv("VITE_SUPABASE_ANON_KEY", request) ||
+      readServerEnv("SUPABASE_SECRET_KEY", request) ||
+      readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
+      (typeof process !== "undefined"
+        ? process.env.SUPABASE_PUBLISHABLE_KEY ||
+          process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+          process.env.SUPABASE_ANON_KEY ||
+          process.env.VITE_SUPABASE_ANON_KEY ||
+          process.env.SUPABASE_SECRET_KEY ||
+          process.env.SUPABASE_SERVICE_ROLE_KEY ||
+          ""
+        : ""),
   );
 }
+
+const opaqueKeySafeFetch = createSupabaseOpaqueKeySafeFetch();
 
 function getAdminClient(request: Request, bearerToken?: string) {
   const url = getSupabaseUrl(request);
@@ -101,7 +105,10 @@ function getAdminClient(request: Request, bearerToken?: string) {
 
   return createClient<Database>(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
-    ...(Object.keys(headers).length > 0 ? { global: { headers } } : {}),
+    global: {
+      fetch: opaqueKeySafeFetch,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    },
   });
 }
 
@@ -116,6 +123,7 @@ function getUserScopedClient(request: Request, bearerToken: string) {
   return createClient<Database>(url, anonKey, {
     auth: { persistSession: false, autoRefreshToken: false },
     global: {
+      fetch: opaqueKeySafeFetch,
       headers: {
         Authorization: `Bearer ${bearerToken}`,
       },
@@ -637,21 +645,53 @@ async function authenticateStorageRequest(
     return { ok: true, user: cached.user, session: guard.session };
   }
 
+  let resolvedUser: User | null = null;
   try {
-    const { data, error } = await adminClient.auth.getUser(guard.session.token);
-    if (error || !data?.user?.id) {
-      return { ok: false, status: 401, error: "Unauthorized", code: "UNAUTHORIZED" };
+    // Prefer the user-scoped publishable client first so misconfigured/rotating secret keys never break reads
+    const userClient = getUserScopedClient(request, guard.session.token);
+    const { data, error } = await userClient.auth.getUser(guard.session.token);
+    if (!error && data?.user?.id === guard.session.userId) {
+      resolvedUser = data.user;
     }
-    const jwtExpMs =
-      typeof guard.session.claims.exp === "number" ? guard.session.claims.exp * 1000 : now + 60_000;
-    const cacheExp = Math.min(now + 60_000, jwtExpMs);
-    if (cacheExp > now) {
-      cacheVerifiedUser(guard.session.tokenHash, data.user, cacheExp);
-    }
-    return { ok: true, user: data.user, session: guard.session };
   } catch {
+    // fall through to admin client / verified claims
+  }
+
+  if (!resolvedUser) {
+    try {
+      const { data, error } = await adminClient.auth.getUser(guard.session.token);
+      if (!error && data?.user?.id === guard.session.userId) {
+        resolvedUser = data.user;
+      }
+    } catch {
+      // fall through to verified claims
+    }
+  }
+
+  // `authenticateApiRequest` already cryptographically verified the JWT via Supabase JWKS (`getClaims`)
+  // or `getUser`. If the secondary profile fetch failed transiently, synthesize a verified minimal User.
+  if (!resolvedUser && guard.session.userId) {
+    resolvedUser = {
+      id: guard.session.userId,
+      email: guard.session.email,
+      aud: "authenticated",
+      app_metadata: {},
+      user_metadata: {},
+      created_at: "",
+    } as User;
+  }
+
+  if (!resolvedUser) {
     return { ok: false, status: 401, error: "Unauthorized", code: "UNAUTHORIZED" };
   }
+
+  const jwtExpMs =
+    typeof guard.session.claims.exp === "number" ? guard.session.claims.exp * 1000 : now + 60_000;
+  const cacheExp = Math.min(now + 60_000, jwtExpMs);
+  if (cacheExp > now) {
+    cacheVerifiedUser(guard.session.tokenHash, resolvedUser, cacheExp);
+  }
+  return { ok: true, user: resolvedUser, session: guard.session };
 }
 
 const ALLOWED_BUCKETS = new Set(["gallery", "media"]);
@@ -764,20 +804,25 @@ function sanitizeAnonymousDiaryRow(r: Record<string, unknown>): Record<string, u
   };
 }
 
-async function fetchUserRowsFromSupabase(
-  request: Request,
-  bearerToken: string,
+type SupabaseTableQueryResult = {
+  rows: Record<string, unknown>[];
+  ok: boolean;
+};
+
+async function queryUserRowsWithClient(
+  client: ReturnType<typeof getUserScopedClient>,
   userId: string,
   table: string,
-): Promise<Record<string, unknown>[]> {
-  try {
-    const userClient = getUserScopedClient(request, bearerToken);
-    if (table === "profiles") {
-      const { data } = await userClient
-        .from("profiles")
-        .select("id, display_name, tour_completed, created_at, updated_at")
-        .limit(1000);
-      return ((data ?? []) as unknown as Record<string, unknown>[]).map((r) =>
+): Promise<SupabaseTableQueryResult> {
+  if (table === "profiles") {
+    const { data, error } = await client
+      .from("profiles")
+      .select("id, display_name, tour_completed, created_at, updated_at")
+      .limit(1000);
+    if (error) return { rows: [], ok: false };
+    return {
+      ok: true,
+      rows: ((data ?? []) as unknown as Record<string, unknown>[]).map((r) =>
         r.id === userId
           ? r
           : {
@@ -786,34 +831,64 @@ async function fetchUserRowsFromSupabase(
               created_at: r.created_at ?? null,
               updated_at: r.updated_at ?? null,
             },
-      );
-    }
-    if (isB2CommunityTable(table)) {
-      const { data } = await (
-        userClient.from(table as "blog_posts") as ReturnType<typeof userClient.from>
-      )
-        .select("*")
-        .order("created_at", { ascending: false })
-        .limit(500);
-      return (data ?? []) as unknown as Record<string, unknown>[];
-    }
-    if (table === "chat_messages") {
-      const { data } = await userClient
-        .from("chat_messages")
-        .select("*")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: true });
-      const rows = (data ?? []) as unknown as Record<string, unknown>[];
-      return rows.filter((r) => String(r.user_id ?? "") === userId);
-    }
-    const { data } = await (userClient.from(table as "notes") as ReturnType<typeof userClient.from>)
-      .select("*")
-      .eq("user_id" as never, userId as never);
-    const rows = (data ?? []) as unknown as Record<string, unknown>[];
-    return rows.filter((r) => String(r.user_id ?? "") === userId);
-  } catch {
-    return [];
+      ),
+    };
   }
+  if (isB2CommunityTable(table)) {
+    const { data, error } = await (
+      client.from(table as "blog_posts") as ReturnType<typeof client.from>
+    )
+      .select("*")
+      .order("created_at", { ascending: false })
+      .limit(500);
+    if (error) return { rows: [], ok: false };
+    return { ok: true, rows: (data ?? []) as unknown as Record<string, unknown>[] };
+  }
+  if (table === "chat_messages") {
+    const { data, error } = await client
+      .from("chat_messages")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: true });
+    if (error) return { rows: [], ok: false };
+    const rows = (data ?? []) as unknown as Record<string, unknown>[];
+    return { ok: true, rows: rows.filter((r) => String(r.user_id ?? "") === userId) };
+  }
+  const { data, error } = await (client.from(table as "notes") as ReturnType<typeof client.from>)
+    .select("*")
+    .eq("user_id" as never, userId as never);
+  if (error) return { rows: [], ok: false };
+  const rows = (data ?? []) as unknown as Record<string, unknown>[];
+  return { ok: true, rows: rows.filter((r) => String(r.user_id ?? "") === userId) };
+}
+
+async function fetchUserRowsFromSupabase(
+  request: Request,
+  bearerToken: string,
+  userId: string,
+  table: string,
+): Promise<SupabaseTableQueryResult> {
+  try {
+    const userClient = getUserScopedClient(request, bearerToken);
+    const res = await queryUserRowsWithClient(userClient, userId, table);
+    if (res.ok) return res;
+  } catch {
+    // fall through to service-key fallback below
+  }
+
+  // Fallback: if the user-scoped query failed and a server secret key is configured,
+  // query with the secret client strictly scoped to the verified `userId`.
+  if (getSupabaseSecretKey(request)) {
+    try {
+      const adminClient = getAdminClient(request);
+      const adminRes = await queryUserRowsWithClient(adminClient, userId, table);
+      if (adminRes.ok) return adminRes;
+    } catch {
+      // fall through
+    }
+  }
+
+  return { rows: [], ok: false };
 }
 
 async function syncPublicDiaryEntriesToCommunityStore(
@@ -1738,6 +1813,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
 
             const authClient = createClient<Database>(sbUrl, sbKey, {
               auth: { persistSession: false, autoRefreshToken: false },
+              global: { fetch: opaqueKeySafeFetch },
             });
             let authData: Awaited<ReturnType<typeof authClient.auth.signInWithPassword>>["data"];
             let authErr: Awaited<ReturnType<typeof authClient.auth.signInWithPassword>>["error"];
@@ -1900,6 +1976,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
 
             const authClient = createClient<Database>(sbUrl, sbKey, {
               auth: { persistSession: false, autoRefreshToken: false },
+              global: { fetch: opaqueKeySafeFetch },
             });
             let authData: Awaited<ReturnType<typeof authClient.auth.signInWithPassword>>["data"];
             let authErr: Awaited<ReturnType<typeof authClient.auth.signInWithPassword>>["error"];
@@ -2912,10 +2989,11 @@ export const Route = createFileRoute("/api/storage-proxy")({
               let diaryDeletedIdsForPublicSync: Record<string, string> = {};
 
               await withUserTableLock(storeScope, table, async () => {
-                const [b2Doc, sbRows] = await Promise.all([
+                const [b2Doc, sbRes] = await Promise.all([
                   b2GetTableStore(b2Config, storeScope, table).catch(() => null),
                   fetchUserRowsFromSupabase(request, bearerToken, user.id, table),
                 ]);
+                const sbRows = sbRes.rows;
                 const { mergedDoc, needsB2Save, expiredSessionIds } = mergeB2AndSupabaseRows(
                   storeScope,
                   table,
@@ -3028,21 +3106,32 @@ export const Route = createFileRoute("/api/storage-proxy")({
             // Special handling for the anonymous Public Diary Feed (is_public=true & user_id != user.id)
             if (table === "diary_entries" && url.searchParams.get("publicFeed") === "1") {
               let sbPubRows: Record<string, unknown>[] = [];
+              let sbPubOk = false;
               try {
                 const userClient = getUserScopedClient(request, bearerToken);
-                const { data } = await userClient
+                const { data, error } = await userClient
                   .from("diary_entries")
                   .select("*")
                   .eq("is_public", true)
                   .neq("user_id", user.id)
                   .order("created_at", { ascending: false })
                   .limit(100);
-                sbPubRows = (data ?? []) as unknown as Record<string, unknown>[];
+                if (!error) {
+                  sbPubRows = (data ?? []) as unknown as Record<string, unknown>[];
+                  sbPubOk = true;
+                }
               } catch {
                 sbPubRows = [];
+                sbPubOk = false;
               }
 
               if (!b2Config) {
+                if (!sbPubOk) {
+                  return new Response(JSON.stringify({ error: "Database query failed" }), {
+                    status: 502,
+                    headers: JSON_SECURITY_HEADERS,
+                  });
+                }
                 const anonymized = sbPubRows
                   .filter((r) => r.is_public === true && !r.iv && r.user_id !== user.id)
                   .map((r) => sanitizeAnonymousDiaryRow(r));
@@ -3085,9 +3174,16 @@ export const Route = createFileRoute("/api/storage-proxy")({
             }
 
             const storeScope = isB2CommunityTable(table) ? B2_COMMUNITY_SCOPE : user.id;
-            const sbRows = await fetchUserRowsFromSupabase(request, bearerToken, user.id, table);
+            const sbResult = await fetchUserRowsFromSupabase(request, bearerToken, user.id, table);
+            const sbRows = sbResult.rows;
 
             if (!b2Config) {
+              if (!sbResult.ok) {
+                return new Response(JSON.stringify({ error: "Database query failed" }), {
+                  status: 502,
+                  headers: JSON_SECURITY_HEADERS,
+                });
+              }
               if (table === "chat_sessions") {
                 const nowMs = Date.now();
                 const expiredIds: string[] = [];
@@ -3223,7 +3319,8 @@ export const Route = createFileRoute("/api/storage-proxy")({
             let diaryDeletedAfterMutate: Record<string, string> = {};
 
             const resultRows = await withUserTableLock(storeScope, table, async () => {
-              const sbRows = await fetchUserRowsFromSupabase(request, bearerToken, user.id, table);
+              const sbRes = await fetchUserRowsFromSupabase(request, bearerToken, user.id, table);
+              const sbRows = sbRes.rows;
               const b2Doc = b2Config
                 ? await b2GetTableStore(b2Config, storeScope, table).catch(() => null)
                 : null;

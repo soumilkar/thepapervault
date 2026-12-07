@@ -470,7 +470,7 @@ export function useVoiceNoteRecorder({
       recorder.start(2000);
       setStatusSync("recording");
       if (autoTranscribeRef.current) {
-        prewarmCompanionTransportKey();
+        prewarmCompanionTransportKey("/api/voice-transcribe");
       }
 
       // Smooth timer update
@@ -633,7 +633,16 @@ export function useVoiceNoteRecorder({
           throw uploadRes.reason;
         }
         attachment = uploadRes.value;
-        transcript = transcribeRes.status === "fulfilled" ? transcribeRes.value.trim() : "";
+        if (transcribeRes.status === "fulfilled") {
+          transcript = transcribeRes.value.trim();
+        } else {
+          transcript = "";
+          const reason =
+            transcribeRes.reason instanceof Error
+              ? transcribeRes.reason.message
+              : "Voice note saved, but auto-transcription failed";
+          toast.error(reason);
+        }
       } else {
         // Opted out: never send audio to any transcription API or AI — strictly client-side encrypted storage only
         attachment = await uploadEncryptedVoiceNote(uId, vKey, combined.blob, combined.durationMs);
@@ -686,71 +695,39 @@ export function VoiceMicButton({
   const isSaving = recorder.status === "saving";
 
   return (
-    <>
-      <button
-        type="button"
-        disabled={disabled || isSaving}
-        onClick={recorder.toggleMic}
-        aria-label={
-          isRecording
-            ? "Pause voice recording"
-            : isPaused
-              ? "Resume voice recording"
-              : "Record voice note"
-        }
-        title={isRecording ? "Pause" : isPaused ? "Resume" : "Voice note"}
-        className={`relative inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm transition disabled:opacity-50 lg:px-2 lg:py-1 ${
-          isRecording
-            ? "bg-destructive/12 text-destructive hover:bg-destructive/20"
-            : isPaused
-              ? "bg-secondary text-primary hover:bg-secondary/80"
-              : "text-foreground/80 hover:bg-secondary hover:text-primary"
-        }`}
-      >
-        {isSaving ? (
-          <Loader2 className="size-4 animate-spin text-sepia" />
-        ) : (
-          <Mic className={`size-4 ${isRecording ? "animate-pulse" : "text-sepia"}`} />
-        )}
-        <span className="hidden lg:inline">Voice</span>
-        {isPaused && (
-          <span
-            aria-hidden="true"
-            className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-accent"
-          />
-        )}
-      </button>
-      <button
-        type="button"
-        disabled={disabled || isSaving}
-        aria-pressed={recorder.autoTranscribe}
-        onClick={recorder.toggleAutoTranscribe}
-        aria-label={
-          recorder.autoTranscribe
-            ? "Auto-transcribe on (click to disable)"
-            : "Auto-transcribe off — audio only (click to enable)"
-        }
-        title={
-          recorder.autoTranscribe
-            ? "Auto-transcribe: On (click to turn off)"
-            : "Auto-transcribe: Off — audio is never sent to any AI or API"
-        }
-        className={`inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm transition disabled:opacity-50 lg:px-2 lg:py-1 ${
-          recorder.autoTranscribe
-            ? "bg-secondary/70 text-primary hover:bg-secondary"
-            : "text-muted-foreground hover:bg-secondary hover:text-foreground"
-        }`}
-      >
-        {recorder.autoTranscribe ? (
-          <Captions className="size-4 text-sepia" />
-        ) : (
-          <CaptionsOff className="size-4 text-muted-foreground" />
-        )}
-        <span className="hidden lg:inline">
-          {recorder.autoTranscribe ? "Transcribe: On" : "Transcribe: Off"}
-        </span>
-      </button>
-    </>
+    <button
+      type="button"
+      disabled={disabled || isSaving}
+      onClick={recorder.toggleMic}
+      aria-label={
+        isRecording
+          ? "Pause voice recording"
+          : isPaused
+            ? "Resume voice recording"
+            : "Record voice note"
+      }
+      title={isRecording ? "Pause" : isPaused ? "Resume" : "Voice note"}
+      className={`relative inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm transition disabled:opacity-50 lg:px-2 lg:py-1 ${
+        isRecording
+          ? "bg-destructive/12 text-destructive hover:bg-destructive/20"
+          : isPaused
+            ? "bg-secondary text-primary hover:bg-secondary/80"
+            : "text-foreground/80 hover:bg-secondary hover:text-primary"
+      }`}
+    >
+      {isSaving ? (
+        <Loader2 className="size-4 animate-spin text-sepia" />
+      ) : (
+        <Mic className={`size-4 ${isRecording ? "animate-pulse" : "text-sepia"}`} />
+      )}
+      <span className="hidden lg:inline">Voice</span>
+      {isPaused && (
+        <span
+          aria-hidden="true"
+          className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-accent"
+        />
+      )}
+    </button>
   );
 }
 

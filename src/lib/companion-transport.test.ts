@@ -6,6 +6,7 @@ import {
   PQ_TRANSPORT_ALGORITHM,
   decryptCompanionRequest,
   decryptStreamChunk,
+  deriveServerTransportIdentityForTest,
   encryptCompanionRequestWithServerKey,
   encryptStreamChunk,
   getServerTransportPublicKey,
@@ -125,5 +126,61 @@ describe("Post-Quantum Hybrid Companion Transport (Protocol v3: ML-KEM-1024 + EC
         }),
       /Invalid ML-KEM-1024/,
     );
+  });
+
+  it("derives identical rotating ML-KEM-1024 + ECDH P-256 keys across serverless routes when a server secret is present", async () => {
+    const secret = "sb_secret_deterministic_test_secret_value_12345";
+    const idA = await deriveServerTransportIdentityForTest(secret, 42);
+    const idB = await deriveServerTransportIdentityForTest(secret, 42);
+    const idNextEpoch = await deriveServerTransportIdentityForTest(secret, 43);
+
+    // Same secret + same epoch => identical across isolates
+    assert.equal(idA.kid, idB.kid);
+    assert.equal(idA.pub, idB.pub);
+    assert.equal(idA.pqPub, idB.pqPub);
+    assert.equal(Buffer.from(idA.pub, "base64").byteLength, 65);
+    assert.equal(Buffer.from(idA.pqPub, "base64").byteLength, 1568);
+
+    // Different epoch => rotates cleanly
+    assert.notEqual(idA.kid, idNextEpoch.kid);
+
+    // End-to-end encrypt with GET /api/companion-stream request env and decrypt on POST /api/voice-transcribe request env
+    const makeRuntimeReq = (url: string) =>
+      Object.assign(new Request(url), {
+        runtime: { cloudflare: { env: { SUPABASE_SECRET_KEY: secret } } },
+      });
+
+    const companionReq = makeRuntimeReq("https://example.test/api/companion-stream");
+    const voiceReq = makeRuntimeReq("https://example.test/api/voice-transcribe");
+
+    const pubFromCompanion = await getServerTransportPublicKey(companionReq);
+    const pubFromVoice = await getServerTransportPublicKey(voiceReq);
+    assert.equal(pubFromCompanion.kid, pubFromVoice.kid);
+
+    const clientKey = await importServerTransportPublicKey(pubFromCompanion);
+    const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig";
+    const { envelope, transportKey } = await encryptCompanionRequestWithServerKey(
+      clientKey,
+      token,
+      {
+        audioBase64: "UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=",
+        mimeType: "audio/wav",
+      },
+    );
+
+    const decrypted = await decryptCompanionRequest(token, envelope, voiceReq);
+    assert.deepEqual(decrypted.payload, {
+      audioBase64: "UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=",
+      mimeType: "audio/wav",
+    });
+
+    const frame = await encryptStreamChunk(
+      decrypted.transportKey,
+      decrypted.ts,
+      0,
+      '{"text":"hello"}',
+    );
+    const plain = await decryptStreamChunk(transportKey, envelope.ts, 0, frame);
+    assert.equal(plain, '{"text":"hello"}');
   });
 });
