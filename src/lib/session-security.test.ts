@@ -14,7 +14,12 @@ import {
   sha256Base64Url,
   verifyDpopProofHeader,
 } from "./session-security";
-import { createSignedProxyDownloadUrl, verifySignedProxyDownloadUrl } from "./b2-storage";
+import {
+  createSignedProxyDownloadUrl,
+  signServerIntegrityRecord,
+  verifyServerIntegrityRecord,
+  verifySignedProxyDownloadUrl,
+} from "./b2-storage";
 import {
   clearCryptoCache,
   decryptText,
@@ -228,6 +233,53 @@ describe("Anti-Session-Hijacking & DPoP Device Binding", () => {
     assert.equal(isRevoked(tokenHash, sessionKey, "user-victim", claims?.iat), true);
   });
 
+  it("immediately revokes a bound session when a forged or malformed X-PV-DPoP proof is sent", async () => {
+    const victimDevice = await generateTestDpopKeyPair();
+    const token = makeFakeJwt({
+      sub: "user-forged",
+      sid: "sid-forged-1",
+      iat: Math.floor(Date.now() / 1000),
+    });
+    const tokenHash = await sha256Base64Url(token);
+    const claims = parseJwtClaims(token);
+    const sessionKey = getSessionKeyFromClaims("user-forged", claims);
+    const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36";
+
+    const validProof = await signTestDpopProof({
+      privateKey: victimDevice.privateKey,
+      publicJwk: victimDevice.publicJwk,
+      method: "POST",
+      pathname: "/api/storage-proxy",
+      accessToken: token,
+    });
+    const bindRes = await enforceSessionBinding({
+      sessionKey,
+      userId: "user-forged",
+      tokenHash,
+      accessToken: token,
+      method: "POST",
+      pathname: "/api/storage-proxy",
+      proofHeader: validProof,
+      userAgent: ua,
+    });
+    assert.equal(bindRes.ok, true);
+
+    // Attacker sends a malformed/forged DPoP header on the bound session -> must reject AND revoke
+    const forgedRes = await enforceSessionBinding({
+      sessionKey,
+      userId: "user-forged",
+      tokenHash,
+      accessToken: token,
+      method: "POST",
+      pathname: "/api/storage-proxy",
+      proofHeader: "eyJ2IjoxfQ.forgedsignature",
+      userAgent: ua,
+    });
+    assert.equal(forgedRes.ok, false);
+    assert.equal(forgedRes.hijackDetected, true);
+    assert.equal(isRevoked(tokenHash, sessionKey, "user-forged", claims?.iat), true);
+  });
+
   it("detects cross-client User-Agent family replay and revokes session", async () => {
     const device = await generateTestDpopKeyPair();
     const token = makeFakeJwt({
@@ -313,6 +365,15 @@ describe("Anti-Session-Hijacking & DPoP Device Binding", () => {
     });
     assert.equal(isCrossSiteApiRequest(evilOrigin), true);
 
+    const nullOrigin = new Request("https://thepapervault.vercel.app/api/storage-proxy", {
+      method: "POST",
+      headers: {
+        origin: "null",
+        host: "thepapervault.vercel.app",
+      },
+    });
+    assert.equal(isCrossSiteApiRequest(nullOrigin), true);
+
     const legitSameOrigin = new Request("http://localhost:3000/api/storage-proxy", {
       method: "POST",
       headers: {
@@ -365,6 +426,37 @@ describe("Signed Proxy Download URLs & Internal Path Protection", () => {
         exp,
         sig,
       ),
+      false,
+    );
+  });
+
+  it("signs and verifies server integrity records and rejects tampering or domain swaps", async () => {
+    const req = new Request("https://thepapervault.vercel.app/api/storage-proxy");
+    const lockoutPayload = JSON.stringify({
+      userId: "u-123",
+      failedAttempts: 5,
+      lockedUntil: 1999999999000,
+    });
+    const sig = await signServerIntegrityRecord("vault-lockout", lockoutPayload, req);
+    assert.ok(sig.length > 20);
+
+    assert.equal(
+      await verifyServerIntegrityRecord("vault-lockout", lockoutPayload, sig, req),
+      true,
+    );
+    // Tampering with failedAttempts or lockedUntil must fail verification
+    const tamperedPayload = JSON.stringify({
+      userId: "u-123",
+      failedAttempts: 0,
+      lockedUntil: 0,
+    });
+    assert.equal(
+      await verifyServerIntegrityRecord("vault-lockout", tamperedPayload, sig, req),
+      false,
+    );
+    // Cross-domain reuse must fail verification
+    assert.equal(
+      await verifyServerIntegrityRecord("security-questions", lockoutPayload, sig, req),
       false,
     );
   });

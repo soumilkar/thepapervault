@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Loader2, Mic, Pause, Play, Trash2 } from "lucide-react";
+import { Captions, CaptionsOff, Check, Loader2, Mic, Pause, Play, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   combineVoiceSegments,
@@ -14,6 +14,9 @@ import {
   type EncryptedVoiceSegment,
   type VoiceNoteAttachment,
 } from "@/lib/voice-notes";
+import { prewarmCompanionTransportKey } from "@/lib/companion-transport";
+import { transcribeVoiceAudioBlob } from "@/lib/voice-transcription";
+import { useVoiceAutoTranscribePref } from "@/lib/voice-transcription-pref";
 import { VAULT_LOCKED_EVENT } from "@/lib/vault";
 
 type LocalSegment = {
@@ -24,6 +27,11 @@ type LocalSegment = {
 
 export type VoiceRecorderStatus = "idle" | "recording" | "paused" | "saving";
 
+export type VoiceSaveResult = {
+  attachment: VoiceNoteAttachment;
+  transcript: string;
+};
+
 export type VoiceRecorderController = {
   status: VoiceRecorderStatus;
   elapsedMs: number;
@@ -31,11 +39,14 @@ export type VoiceRecorderController = {
   previewPlaying: boolean;
   previewLoading: boolean;
   hasDraft: boolean;
+  autoTranscribe: boolean;
+  setAutoTranscribe: (enabled: boolean) => void;
+  toggleAutoTranscribe: () => void;
   toggleMic: () => void;
   pause: () => void;
   resume: () => void;
   togglePreview: () => void;
-  finishAndSave: () => Promise<VoiceNoteAttachment | null>;
+  finishAndSave: () => Promise<VoiceSaveResult | null>;
   discard: () => Promise<void>;
 };
 
@@ -53,13 +64,20 @@ export function useVoiceNoteRecorder({
   draftScope: string;
   vaultKey: CryptoKey | null;
   enabled?: boolean;
-  onUploaded?: (attachment: VoiceNoteAttachment) => void;
+  onUploaded?: (attachment: VoiceNoteAttachment, transcript: string) => void;
 }): VoiceRecorderController {
   const [status, setStatus] = useState<VoiceRecorderStatus>("idle");
   const [elapsedMs, setElapsedMs] = useState(0);
   const [levels, setLevels] = useState<number[]>(IDLE_LEVELS);
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [autoTranscribe, setAutoTranscribe] = useVoiceAutoTranscribePref();
+  const autoTranscribeRef = useRef(autoTranscribe);
+  autoTranscribeRef.current = autoTranscribe;
+
+  const toggleAutoTranscribe = useCallback(() => {
+    setAutoTranscribe(!autoTranscribeRef.current);
+  }, [setAutoTranscribe]);
 
   const segmentsRef = useRef<LocalSegment[]>([]);
   const baseDurationMsRef = useRef(0);
@@ -451,6 +469,9 @@ export function useVoiceNoteRecorder({
 
       recorder.start(2000);
       setStatusSync("recording");
+      if (autoTranscribeRef.current) {
+        prewarmCompanionTransportKey();
+      }
 
       // Smooth timer update
       timerIntervalRef.current = window.setInterval(() => {
@@ -569,7 +590,7 @@ export function useVoiceNoteRecorder({
     await deleteEncryptedVoiceDraft(uId, scope);
   }, [cleanupHardware, setStatusSync, stopPreviewAudio]);
 
-  const finishAndSave = useCallback(async (): Promise<VoiceNoteAttachment | null> => {
+  const finishAndSave = useCallback(async (): Promise<VoiceSaveResult | null> => {
     const { userId: uId, draftScope: scope, vaultKey: vKey } = scopeRef.current;
     if (!vKey) {
       toast.error("Unlock your vault to save voice notes");
@@ -597,12 +618,26 @@ export function useVoiceNoteRecorder({
       }
 
       const combined = await combineVoiceSegments(segmentsRef.current);
-      const attachment = await uploadEncryptedVoiceNote(
-        uId,
-        vKey,
-        combined.blob,
-        combined.durationMs,
-      );
+      const shouldTranscribe = autoTranscribeRef.current;
+
+      let attachment: VoiceNoteAttachment;
+      let transcript = "";
+
+      if (shouldTranscribe) {
+        // Run encrypted storage upload and post-quantum encrypted transcription simultaneously for lowest latency
+        const [uploadRes, transcribeRes] = await Promise.allSettled([
+          uploadEncryptedVoiceNote(uId, vKey, combined.blob, combined.durationMs),
+          transcribeVoiceAudioBlob(combined.blob),
+        ]);
+        if (uploadRes.status === "rejected") {
+          throw uploadRes.reason;
+        }
+        attachment = uploadRes.value;
+        transcript = transcribeRes.status === "fulfilled" ? transcribeRes.value.trim() : "";
+      } else {
+        // Opted out: never send audio to any transcription API or AI — strictly client-side encrypted storage only
+        attachment = await uploadEncryptedVoiceNote(uId, vKey, combined.blob, combined.durationMs);
+      }
 
       // Auto-delete incomplete recording from browser cache immediately after saving
       await deleteEncryptedVoiceDraft(uId, scope);
@@ -611,8 +646,8 @@ export function useVoiceNoteRecorder({
       setElapsedMs(0);
       setStatusSync("idle");
 
-      onUploadedRef.current?.(attachment);
-      return attachment;
+      onUploadedRef.current?.(attachment, transcript);
+      return { attachment, transcript };
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save voice note");
       setStatusSync(segmentsRef.current.length > 0 ? "paused" : "idle");
@@ -627,6 +662,9 @@ export function useVoiceNoteRecorder({
     previewPlaying,
     previewLoading,
     hasDraft: status === "recording" || status === "paused" || status === "saving",
+    autoTranscribe,
+    setAutoTranscribe,
+    toggleAutoTranscribe,
     toggleMic,
     pause,
     resume,
@@ -648,39 +686,71 @@ export function VoiceMicButton({
   const isSaving = recorder.status === "saving";
 
   return (
-    <button
-      type="button"
-      disabled={disabled || isSaving}
-      onClick={recorder.toggleMic}
-      aria-label={
-        isRecording
-          ? "Pause voice recording"
-          : isPaused
-            ? "Resume voice recording"
-            : "Record voice note"
-      }
-      title={isRecording ? "Pause" : isPaused ? "Resume" : "Voice note"}
-      className={`relative inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm transition disabled:opacity-50 lg:px-2 lg:py-1 ${
-        isRecording
-          ? "bg-destructive/12 text-destructive hover:bg-destructive/20"
-          : isPaused
-            ? "bg-secondary text-primary hover:bg-secondary/80"
-            : "text-foreground/80 hover:bg-secondary hover:text-primary"
-      }`}
-    >
-      {isSaving ? (
-        <Loader2 className="size-4 animate-spin text-sepia" />
-      ) : (
-        <Mic className={`size-4 ${isRecording ? "animate-pulse" : "text-sepia"}`} />
-      )}
-      <span className="hidden lg:inline">Voice</span>
-      {isPaused && (
-        <span
-          aria-hidden="true"
-          className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-accent"
-        />
-      )}
-    </button>
+    <>
+      <button
+        type="button"
+        disabled={disabled || isSaving}
+        onClick={recorder.toggleMic}
+        aria-label={
+          isRecording
+            ? "Pause voice recording"
+            : isPaused
+              ? "Resume voice recording"
+              : "Record voice note"
+        }
+        title={isRecording ? "Pause" : isPaused ? "Resume" : "Voice note"}
+        className={`relative inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm transition disabled:opacity-50 lg:px-2 lg:py-1 ${
+          isRecording
+            ? "bg-destructive/12 text-destructive hover:bg-destructive/20"
+            : isPaused
+              ? "bg-secondary text-primary hover:bg-secondary/80"
+              : "text-foreground/80 hover:bg-secondary hover:text-primary"
+        }`}
+      >
+        {isSaving ? (
+          <Loader2 className="size-4 animate-spin text-sepia" />
+        ) : (
+          <Mic className={`size-4 ${isRecording ? "animate-pulse" : "text-sepia"}`} />
+        )}
+        <span className="hidden lg:inline">Voice</span>
+        {isPaused && (
+          <span
+            aria-hidden="true"
+            className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-accent"
+          />
+        )}
+      </button>
+      <button
+        type="button"
+        disabled={disabled || isSaving}
+        aria-pressed={recorder.autoTranscribe}
+        onClick={recorder.toggleAutoTranscribe}
+        aria-label={
+          recorder.autoTranscribe
+            ? "Auto-transcribe on (click to disable)"
+            : "Auto-transcribe off — audio only (click to enable)"
+        }
+        title={
+          recorder.autoTranscribe
+            ? "Auto-transcribe: On (click to turn off)"
+            : "Auto-transcribe: Off — audio is never sent to any AI or API"
+        }
+        className={`inline-flex items-center justify-center gap-1.5 rounded-md p-1.5 text-sm transition disabled:opacity-50 lg:px-2 lg:py-1 ${
+          recorder.autoTranscribe
+            ? "bg-secondary/70 text-primary hover:bg-secondary"
+            : "text-muted-foreground hover:bg-secondary hover:text-foreground"
+        }`}
+      >
+        {recorder.autoTranscribe ? (
+          <Captions className="size-4 text-sepia" />
+        ) : (
+          <CaptionsOff className="size-4 text-muted-foreground" />
+        )}
+        <span className="hidden lg:inline">
+          {recorder.autoTranscribe ? "Transcribe: On" : "Transcribe: Off"}
+        </span>
+      </button>
+    </>
   );
 }
 
@@ -722,6 +792,37 @@ export function VoiceRecorderBar({ recorder }: { recorder: VoiceRecorderControll
       </div>
 
       <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          disabled={isSaving}
+          aria-pressed={recorder.autoTranscribe}
+          onClick={recorder.toggleAutoTranscribe}
+          aria-label={
+            recorder.autoTranscribe
+              ? "Auto-transcribe on (click to disable)"
+              : "Auto-transcribe off — audio only (click to enable)"
+          }
+          title={
+            recorder.autoTranscribe
+              ? "Auto-transcribe: On (click to turn off)"
+              : "Auto-transcribe: Off — audio is never sent to any AI or API"
+          }
+          className={`flex h-7 items-center justify-center gap-1 rounded-full border px-2 text-xs font-medium transition disabled:opacity-50 ${
+            recorder.autoTranscribe
+              ? "border-primary/35 bg-secondary text-primary hover:bg-secondary/80"
+              : "border-border bg-card text-muted-foreground hover:bg-secondary hover:text-foreground"
+          }`}
+        >
+          {recorder.autoTranscribe ? (
+            <Captions className="size-3.5 shrink-0" />
+          ) : (
+            <CaptionsOff className="size-3.5 shrink-0" />
+          )}
+          <span className="hidden lg:inline">
+            {recorder.autoTranscribe ? "Transcribe: On" : "Transcribe: Off"}
+          </span>
+        </button>
+
         {isRecording && (
           <button
             type="button"

@@ -152,21 +152,18 @@ export async function resolveB2Config(request?: Request): Promise<B2Config | nul
   const bucket =
     readServerEnv("B2_BUCKET_NAME", request) ||
     readServerEnv("BACKBLAZE_BUCKET_NAME", request) ||
-    readServerEnv("VITE_B2_BUCKET_NAME", request) ||
     readServerEnv("R2_BUCKET_NAME", request);
 
   const keyId =
     readServerEnv("B2_KEY_ID", request) ||
     readServerEnv("B2_ACCESS_KEY_ID", request) ||
     readServerEnv("BACKBLAZE_KEY_ID", request) ||
-    readServerEnv("VITE_B2_KEY_ID", request) ||
     readServerEnv("R2_ACCESS_KEY_ID", request);
 
   const applicationKey =
     readServerEnv("B2_APPLICATION_KEY", request) ||
     readServerEnv("B2_SECRET_ACCESS_KEY", request) ||
     readServerEnv("BACKBLAZE_APPLICATION_KEY", request) ||
-    readServerEnv("VITE_B2_APPLICATION_KEY", request) ||
     readServerEnv("R2_SECRET_ACCESS_KEY", request);
 
   if (!bucket || !keyId || !applicationKey) {
@@ -174,9 +171,7 @@ export async function resolveB2Config(request?: Request): Promise<B2Config | nul
   }
 
   let rawEndpoint =
-    readServerEnv("B2_ENDPOINT", request) ||
-    readServerEnv("BACKBLAZE_ENDPOINT", request) ||
-    readServerEnv("VITE_B2_ENDPOINT", request);
+    readServerEnv("B2_ENDPOINT", request) || readServerEnv("BACKBLAZE_ENDPOINT", request);
 
   if (!rawEndpoint) {
     const r2AccountId = readServerEnv("R2_ACCOUNT_ID", request);
@@ -417,10 +412,48 @@ async function getDerivedProxySigningKey(request?: Request): Promise<string> {
   const rawSecret =
     readServerEnv("PROXY_SIGNING_SECRET", request) ||
     readServerEnv("B2_APPLICATION_KEY", request) ||
+    readServerEnv("SUPABASE_SECRET_KEY", request) ||
     readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
     readServerEnv("GROQ_API_KEY", request) ||
     runtimeFallbackSecret;
   return toHex(await hmacSha256(rawSecret, "papervault:proxy-download-signing-key:v2"));
+}
+
+async function getDerivedServerIntegrityKey(domain: string, request?: Request): Promise<string> {
+  const rawSecret =
+    readServerEnv("PROXY_SIGNING_SECRET", request) ||
+    readServerEnv("B2_APPLICATION_KEY", request) ||
+    readServerEnv("SUPABASE_SECRET_KEY", request) ||
+    readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
+    readServerEnv("GROQ_API_KEY", request) ||
+    runtimeFallbackSecret;
+  return toHex(await hmacSha256(rawSecret, `papervault:integrity:${domain}:v1`));
+}
+
+export async function signServerIntegrityRecord(
+  domain: string,
+  canonicalPayload: string,
+  request?: Request,
+): Promise<string> {
+  const key = await getDerivedServerIntegrityKey(domain, request);
+  return toHex(await hmacSha256(key, canonicalPayload));
+}
+
+export async function verifyServerIntegrityRecord(
+  domain: string,
+  canonicalPayload: string,
+  signature: unknown,
+  request?: Request,
+): Promise<boolean> {
+  if (typeof signature !== "string" || signature.length !== 64) {
+    return false;
+  }
+  const expected = await signServerIntegrityRecord(domain, canonicalPayload, request);
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ signature.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 export async function createSignedProxyDownloadUrl(

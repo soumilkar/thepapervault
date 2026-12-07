@@ -9,31 +9,64 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: keep-supabase-awake
+  cancel-in-progress: false
+
 jobs:
   ping-supabase:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Ping Supabase
         env:
-          SUPABASE_URL: "https://lffxkhqwyvgpqkkqhznm.supabase.co"
-          SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImxmZnhraHF3eXZncHFra3Foem5tIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTM2NzE4NTIsImV4cCI6MjEwOTI0Nzg1Mn0.976G_PgCYpboqWxY-chNLIiyAnIpxL0t4VAgEkWvdFok"
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY || secrets.SUPABASE_ANON_KEY }}
         run: |
+          if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_KEY}" ]; then
+            echo "::error::Missing GitHub Secrets. Add SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY (sb_publishable_...) in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
           CLEAN_URL="${SUPABASE_URL%/}"
+
+          # 1. Ping Auth service health
           echo "Pinging ${CLEAN_URL}/auth/v1/health ..."
-          response=$(curl -s -o /dev/null -w "%{http_code}" \
+          auth_status=$(curl -sS -o /dev/null -w "%{http_code}" \
+            --retry 3 --retry-delay 5 --max-time 20 \
             "${CLEAN_URL}/auth/v1/health" \
-            -H "apikey: ${SUPABASE_ANON_KEY}")
-          echo "HTTP Status: $response"
+            -H "apikey: ${SUPABASE_KEY}" || echo "000")
+          echo "Auth health HTTP status: ${auth_status}"
+
+          # 2. Ping PostgREST / Postgres gateway (counts as active DB traffic; uses apikey header for sb_publishable_ compatibility)
+          echo "Pinging ${CLEAN_URL}/rest/v1/ ..."
+          rest_status=$(curl -sS -o /dev/null -w "%{http_code}" \
+            --retry 3 --retry-delay 5 --max-time 20 \
+            "${CLEAN_URL}/rest/v1/" \
+            -H "apikey: ${SUPABASE_KEY}" || echo "000")
+          echo "REST gateway HTTP status: ${rest_status}"
+
+          if [ "${auth_status}" != "200" ] && [ "${rest_status}" != "200" ]; then
+            echo "::error::Supabase keep-alive ping failed (auth=${auth_status}, rest=${rest_status}). Verify SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY secrets."
+            exit 1
+          fi
 
       - name: Auto-commit to reset GitHub 60-day inactivity timer
+        continue-on-error: true
         run: |
-          date -u +"Last active: %Y-%m-%d %H:%M:%S UTC" > .keepalive
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+          date -u +"Last active: %Y-%m-%d %H:%M:%S UTC" > .keepalive
           git add .keepalive
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
           # [skip ci] prevents Vercel from triggering a rebuild on every ping
-          git commit -m "chore: keep alive [skip ci]" || exit 0
-          git push
+          git commit -m "chore: keep alive [skip ci]"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

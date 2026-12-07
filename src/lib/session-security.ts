@@ -189,6 +189,10 @@ export function revokeSessionKey(sessionKey: string, now = Date.now()): void {
 
 export function revokeAllUserSessions(userId: string, now = Date.now()): void {
   if (!userId) return;
+  if (userRevokedBeforeSec.size >= MAX_REVOCATION_ENTRIES) {
+    const oldestKey = userRevokedBeforeSec.keys().next().value;
+    if (oldestKey !== undefined) userRevokedBeforeSec.delete(oldestKey);
+  }
   const watermarkSec = Math.floor(now / 1000) + 1;
   userRevokedBeforeSec.set(userId, watermarkSec);
   // Purge cached tokens and bindings belonging to this user
@@ -234,8 +238,11 @@ export function isCrossSiteApiRequest(request: Request): boolean {
   }
 
   const origin = (request.headers.get("origin") || "").trim();
-  if (!origin || origin === "null") {
+  if (!origin) {
     return false;
+  }
+  if (origin === "null") {
+    return true;
   }
 
   try {
@@ -416,11 +423,17 @@ export async function enforceSessionBinding(params: {
 
   // If a proof header was provided, it MUST be cryptographically valid
   if (proofResult.present && !proofResult.valid) {
+    const isForgery =
+      proofResult.reason === "DPoP access-token hash mismatch" ||
+      proofResult.reason === "DPoP signature verification failed" ||
+      proofResult.reason === "DPoP proof replay detected";
+    if (activeBinding?.jkt || isForgery) {
+      revokeSessionKey(params.sessionKey, nowMs);
+      revokeTokenHash(params.tokenHash, nowMs);
+    }
     return {
       ok: false,
-      hijackDetected:
-        proofResult.reason === "DPoP access-token hash mismatch" ||
-        proofResult.reason === "DPoP signature verification failed",
+      hijackDetected: Boolean(activeBinding?.jkt || isForgery),
       reason: proofResult.reason || "Invalid session proof",
     };
   }

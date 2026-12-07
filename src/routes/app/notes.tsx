@@ -39,6 +39,7 @@ import {
 } from "@/lib/crypto";
 import { folderOptions, folderWithDescendants, type FolderRow } from "@/lib/folders";
 import { transcribeHandwritingFile } from "@/lib/handwriting-ocr";
+import { mergeTranscribedText } from "@/lib/voice-transcription-utils";
 import { VoiceNoteList } from "@/components/VoiceNotePlayer";
 import {
   useVoiceNoteRecorder,
@@ -1029,16 +1030,22 @@ function NotesPage() {
     draftScope: voiceDraftScope,
     vaultKey: key,
     enabled: !!key,
-    onUploaded: (attachment) => {
+    onUploaded: (attachment, transcript) => {
       if (activeNote) {
         setSVoiceNotes((prev) =>
           prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
         );
+        if (transcript) {
+          setSContent((prev) => mergeTranscribedText(prev, transcript));
+        }
         setSheetEditing(true);
       } else {
         setDraftVoiceNotes((prev) =>
           prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
         );
+        if (transcript) {
+          setDraft((c) => ({ ...c, content: mergeTranscribedText(c.content, transcript) }));
+        }
       }
     },
   });
@@ -1757,17 +1764,23 @@ function NotesPage() {
           onSubmit={async (e) => {
             e.preventDefault();
             let pendingAttachment: VoiceNoteAttachment | null = null;
+            let pendingTranscript = "";
             if (voiceRecorder.hasDraft) {
-              pendingAttachment = await voiceRecorder.finishAndSave();
+              const savedVoice = await voiceRecorder.finishAndSave();
+              pendingAttachment = savedVoice?.attachment ?? null;
+              pendingTranscript = savedVoice?.transcript ?? "";
             }
             if (activeNote) {
               const nextVoiceNotes = pendingAttachment
                 ? [...sVoiceNotes.filter((v) => v.id !== pendingAttachment.id), pendingAttachment]
                 : sVoiceNotes;
+              const nextContent = pendingTranscript
+                ? mergeTranscribedText(sContent, pendingTranscript)
+                : sContent;
               update.mutate({
                 note: activeNote,
                 title: sTitle,
-                content: sContent,
+                content: nextContent,
                 tags: sTags,
                 folder_id: sFolderId,
                 voiceNotes: nextVoiceNotes,
@@ -1781,11 +1794,14 @@ function NotesPage() {
                     pendingAttachment,
                   ]
                 : draftVoiceNotes;
-              if (content.trim() || title.trim() || image || nextVoiceNotes.length > 0) {
+              const nextContent = pendingTranscript
+                ? mergeTranscribedText(content, pendingTranscript)
+                : content;
+              if (nextContent.trim() || title.trim() || image || nextVoiceNotes.length > 0) {
                 create.mutate({
                   id: crypto.randomUUID(),
                   title,
-                  content,
+                  content: nextContent,
                   tags,
                   folderId,
                   voiceNotes: nextVoiceNotes,

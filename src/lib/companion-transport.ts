@@ -218,6 +218,11 @@ async function fetchServerPublicKey(forceRefresh = false): Promise<CachedServerP
   }
 }
 
+export function prewarmCompanionTransportKey(): void {
+  if (typeof navigator !== "undefined" && !navigator.onLine) return;
+  void fetchServerPublicKey(false).catch(() => {});
+}
+
 function computeTranscriptHashHex(pqCtBytes: Uint8Array, epkBytes: Uint8Array): string {
   const digest = sha3_512(concatBytes(pqCtBytes, epkBytes));
   return bytesToHex(digest);

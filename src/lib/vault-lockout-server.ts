@@ -1,6 +1,12 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
-import { b2GetStorageObject, b2PutStorageObject, type B2Config } from "@/lib/b2-storage";
+import {
+  b2GetStorageObject,
+  b2PutStorageObject,
+  signServerIntegrityRecord,
+  verifyServerIntegrityRecord,
+  type B2Config,
+} from "@/lib/b2-storage";
 import {
   BASE_VAULT_LOCKOUT_MS,
   computeVaultLockoutDurationMs,
@@ -23,13 +29,69 @@ export type VaultLockoutState = {
   sqSignInVerifiedAt: number;
   lastEmailSentAt: number;
   updatedAt: string;
+  _server_sig?: string;
 };
 
 const LOCKOUT_MEM_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_LOCKOUT_MEM_ENTRIES = 2000;
 const vaultLockoutMemStore = new Map<
   string,
   { state: VaultLockoutState | null; cachedAt: number }
 >();
+
+function setLockoutMemCache(key: string, state: VaultLockoutState | null) {
+  const now = Date.now();
+  if (vaultLockoutMemStore.size >= MAX_LOCKOUT_MEM_ENTRIES) {
+    for (const [k, v] of vaultLockoutMemStore) {
+      if (
+        now - v.cachedAt >= LOCKOUT_MEM_CACHE_TTL_MS ||
+        vaultLockoutMemStore.size >= MAX_LOCKOUT_MEM_ENTRIES
+      ) {
+        vaultLockoutMemStore.delete(k);
+      }
+    }
+  }
+  vaultLockoutMemStore.set(key, { state, cachedAt: now });
+}
+
+function canonicalizeLockoutState(s: VaultLockoutState): string {
+  return JSON.stringify([
+    s.version,
+    s.userId ?? "",
+    s.emailHash ?? "",
+    s.failedAttempts,
+    s.escalationStage,
+    s.requireSecurityQuestionsOnSignIn,
+    s.lockoutCount,
+    s.lockedUntil,
+    s.lastLockDurationMs,
+    s.lastFailedAt,
+    s.lastEscalatedAt,
+    s.sqSignInVerifiedAt,
+    s.lastEmailSentAt,
+    s.updatedAt,
+  ]);
+}
+
+function isMoreRestrictiveLockout(
+  candidate: VaultLockoutState,
+  baseline: VaultLockoutState | null,
+): boolean {
+  if (!baseline) {
+    return (
+      candidate.escalationStage > 0 ||
+      candidate.lockedUntil > Date.now() ||
+      candidate.failedAttempts > 0 ||
+      candidate.requireSecurityQuestionsOnSignIn
+    );
+  }
+  return (
+    candidate.lockedUntil > baseline.lockedUntil ||
+    candidate.escalationStage > baseline.escalationStage ||
+    candidate.lockoutCount > baseline.lockoutCount ||
+    candidate.failedAttempts > baseline.failedAttempts
+  );
+}
 
 export function createEmptyLockoutState(userId?: string, emailHash?: string): VaultLockoutState {
   return {
@@ -57,6 +119,12 @@ function normalizeState(
 ): VaultLockoutState | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
+  const updatedAtRaw = typeof r.updatedAt === "string" ? r.updatedAt : new Date(0).toISOString();
+  const parsedTs = Date.parse(updatedAtRaw);
+  // Reject future-dated forged timestamps (> 60s ahead of server clock)
+  if (!Number.isNaN(parsedTs) && parsedTs > Date.now() + 60_000) {
+    return null;
+  }
   return {
     version: 1,
     userId: typeof r.userId === "string" ? r.userId : userId,
@@ -71,7 +139,8 @@ function normalizeState(
     lastEscalatedAt: Math.max(0, Number(r.lastEscalatedAt) || 0),
     sqSignInVerifiedAt: Math.max(0, Number(r.sqSignInVerifiedAt) || 0),
     lastEmailSentAt: Math.max(0, Number(r.lastEmailSentAt) || 0),
-    updatedAt: typeof r.updatedAt === "string" ? r.updatedAt : new Date(0).toISOString(),
+    updatedAt: updatedAtRaw,
+    ...(typeof r._server_sig === "string" ? { _server_sig: r._server_sig } : {}),
   };
 }
 
@@ -150,7 +219,7 @@ async function readLockoutBlob(params: {
     }
   }
 
-  vaultLockoutMemStore.set(params.objectPath, { state: found, cachedAt: Date.now() });
+  setLockoutMemCache(params.objectPath, found);
   return found;
 }
 
@@ -161,7 +230,7 @@ async function writeLockoutBlob(params: {
   adminClient: SupabaseClient<Database>;
   userClient?: SupabaseClient<Database> | null;
 }): Promise<void> {
-  vaultLockoutMemStore.set(params.objectPath, { state: params.state, cachedAt: Date.now() });
+  setLockoutMemCache(params.objectPath, params.state);
   const serialized = JSON.stringify(params.state);
   const bytes = new TextEncoder().encode(serialized);
   const blob = new Blob([bytes], { type: "application/octet-stream" });
@@ -197,6 +266,7 @@ async function writeLockoutBlob(params: {
 }
 
 export async function readVaultLockoutState(params: {
+  request?: Request;
   userId?: string;
   emailHash?: string;
   userMetadata?: Record<string, unknown>;
@@ -204,24 +274,18 @@ export async function readVaultLockoutState(params: {
   adminClient: SupabaseClient<Database>;
   userClient?: SupabaseClient<Database> | null;
 }): Promise<VaultLockoutState> {
-  const reads: Promise<VaultLockoutState | null>[] = [];
+  const serverOnlyReads: Promise<VaultLockoutState | null>[] = [];
   if (params.userId) {
-    reads.push(
+    serverOnlyReads.push(
       readLockoutBlob({
         objectPath: `_vault_lockout/usr_${params.userId}.json`,
         b2Config: params.b2Config,
         adminClient: params.adminClient,
       }),
-      readLockoutBlob({
-        objectPath: `${params.userId}/_vault_lockout.json`,
-        b2Config: params.b2Config,
-        adminClient: params.adminClient,
-        userClient: params.userClient,
-      }),
     );
   }
   if (params.emailHash) {
-    reads.push(
+    serverOnlyReads.push(
       readLockoutBlob({
         objectPath: `_vault_lockout/em_${params.emailHash}.json`,
         b2Config: params.b2Config,
@@ -230,11 +294,56 @@ export async function readVaultLockoutState(params: {
     );
   }
 
-  const resolved = await Promise.all(reads);
+  const userWritableRead = params.userId
+    ? readLockoutBlob({
+        objectPath: `${params.userId}/_vault_lockout.json`,
+        b2Config: params.b2Config,
+        adminClient: params.adminClient,
+        userClient: params.userClient,
+      })
+    : Promise.resolve(null);
 
-  // Only consider user_metadata if server storage had no record AND metadata shows a restriction
-  // (Prevents an attacker from resetting lockout by modifying their own user_metadata)
-  const hasServerRecord = resolved.some(Boolean);
+  const [serverRecords, userWritableRecord] = await Promise.all([
+    Promise.all(serverOnlyReads),
+    userWritableRead,
+  ]);
+
+  const verifyOrFilter = async (
+    rec: VaultLockoutState | null,
+    isUserWritable: boolean,
+    serverBaseline: VaultLockoutState | null,
+  ): Promise<VaultLockoutState | null> => {
+    if (!rec) return null;
+    if (params.userId && rec.userId && rec.userId !== params.userId) return null;
+    if (rec._server_sig) {
+      const valid = await verifyServerIntegrityRecord(
+        "vault-lockout",
+        canonicalizeLockoutState(rec),
+        rec._server_sig,
+        params.request,
+      );
+      if (!valid) return null;
+      return rec;
+    }
+    // Unsigned records from user-writable locations (Supabase user folder / user_metadata)
+    // can NEVER weaken or reset an existing server-owned lockout state.
+    if (isUserWritable) {
+      return isMoreRestrictiveLockout(rec, serverBaseline) ? rec : null;
+    }
+    return rec;
+  };
+
+  const trustedServerCandidates: (VaultLockoutState | null)[] = [];
+  for (const r of serverRecords) {
+    trustedServerCandidates.push(await verifyOrFilter(r, false, null));
+  }
+  const hasServerRecord = trustedServerCandidates.some(Boolean);
+  const serverBest = hasServerRecord
+    ? pickFresherState(trustedServerCandidates, params.userId, params.emailHash)
+    : null;
+
+  const validatedUserWritable = await verifyOrFilter(userWritableRecord, true, serverBest);
+
   let metaState: VaultLockoutState | null = null;
   if (!hasServerRecord && params.userMetadata?.papervault_vault_lockout) {
     const parsed = normalizeState(
@@ -242,18 +351,18 @@ export async function readVaultLockoutState(params: {
       params.userId,
       params.emailHash,
     );
-    if (
-      parsed &&
-      (parsed.escalationStage > 0 || parsed.lockedUntil > Date.now() || parsed.failedAttempts > 0)
-    ) {
-      metaState = parsed;
-    }
+    metaState = await verifyOrFilter(parsed, true, serverBest);
   }
 
-  return pickFresherState([...resolved, metaState], params.userId, params.emailHash);
+  return pickFresherState(
+    [...trustedServerCandidates, validatedUserWritable, metaState],
+    params.userId,
+    params.emailHash,
+  );
 }
 
 export async function saveVaultLockoutState(params: {
+  request?: Request;
   state: VaultLockoutState;
   userId?: string;
   emailHash?: string;
@@ -262,12 +371,22 @@ export async function saveVaultLockoutState(params: {
   userClient?: SupabaseClient<Database> | null;
   updateMetadata?: (patch: Record<string, unknown>) => Promise<void>;
 }): Promise<VaultLockoutState> {
-  const next: VaultLockoutState = {
+  const unsigned: VaultLockoutState = {
     ...params.state,
     version: 1,
     userId: params.userId || params.state.userId,
     emailHash: params.emailHash || params.state.emailHash,
     updatedAt: new Date().toISOString(),
+  };
+  delete unsigned._server_sig;
+  const sig = await signServerIntegrityRecord(
+    "vault-lockout",
+    canonicalizeLockoutState(unsigned),
+    params.request,
+  );
+  const next: VaultLockoutState = {
+    ...unsigned,
+    _server_sig: sig,
   };
 
   const writes: Promise<void>[] = [];

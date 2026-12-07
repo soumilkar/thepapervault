@@ -76,7 +76,6 @@ function readRuntimeEnv(key: string, request?: Request): string {
 function getGroqApiKey(request?: Request): string {
   return (
     readRuntimeEnv("GROQ_API_KEY", request) ||
-    readRuntimeEnv("VITE_GROQ_API_KEY", request) ||
     (typeof process !== "undefined" && process.env.GROQ_API_KEY
       ? process.env.GROQ_API_KEY.trim()
       : "") ||
@@ -87,7 +86,6 @@ function getGroqApiKey(request?: Request): string {
 function getGroqModelOverride(request?: Request): string {
   return (
     readRuntimeEnv("GROQ_MODEL", request) ||
-    readRuntimeEnv("VITE_GROQ_MODEL", request) ||
     (typeof process !== "undefined" && process.env.GROQ_MODEL
       ? process.env.GROQ_MODEL.trim()
       : "") ||

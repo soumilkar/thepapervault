@@ -18,6 +18,8 @@ import {
   mergeB2AndSupabaseRows,
   readServerEnv,
   resolveB2Config,
+  signServerIntegrityRecord,
+  verifyServerIntegrityRecord,
   verifySignedProxyDownloadUrl,
   withUserTableLock,
 } from "@/lib/b2-storage";
@@ -53,18 +55,30 @@ function getSupabaseUrl(request: Request): string {
   );
 }
 
-function getSupabaseAnonOrServiceKey(request: Request): string {
+function getSupabaseSecretKey(request: Request): string {
   return (
-    readServerEnv("SUPABASE_ANON_KEY", request) ||
-    readServerEnv("VITE_SUPABASE_ANON_KEY", request) ||
-    readServerEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
-    readServerEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
+    readServerEnv("SUPABASE_SECRET_KEY", request) ||
     readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
     (typeof process !== "undefined"
-      ? process.env.SUPABASE_ANON_KEY ||
-        process.env.VITE_SUPABASE_ANON_KEY ||
-        process.env.SUPABASE_PUBLISHABLE_KEY ||
+      ? process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || ""
+      : "")
+  );
+}
+
+function getSupabaseAnonOrServiceKey(request: Request): string {
+  return (
+    readServerEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
+    readServerEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
+    readServerEnv("SUPABASE_ANON_KEY", request) ||
+    readServerEnv("VITE_SUPABASE_ANON_KEY", request) ||
+    readServerEnv("SUPABASE_SECRET_KEY", request) ||
+    readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
+    (typeof process !== "undefined"
+      ? process.env.SUPABASE_PUBLISHABLE_KEY ||
         process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+        process.env.SUPABASE_ANON_KEY ||
+        process.env.VITE_SUPABASE_ANON_KEY ||
+        process.env.SUPABASE_SECRET_KEY ||
         process.env.SUPABASE_SERVICE_ROLE_KEY ||
         ""
       : "")
@@ -73,10 +87,7 @@ function getSupabaseAnonOrServiceKey(request: Request): string {
 
 function getAdminClient(request: Request, bearerToken?: string) {
   const url = getSupabaseUrl(request);
-  const serviceKey =
-    readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
-    (typeof process !== "undefined" ? process.env.SUPABASE_SERVICE_ROLE_KEY : "") ||
-    "";
+  const serviceKey = getSupabaseSecretKey(request);
   const key = serviceKey || getSupabaseAnonOrServiceKey(request);
 
   if (!url || !key) {
@@ -96,12 +107,7 @@ function getAdminClient(request: Request, bearerToken?: string) {
 
 function getUserScopedClient(request: Request, bearerToken: string) {
   const url = getSupabaseUrl(request);
-  const anonKey =
-    readServerEnv("SUPABASE_ANON_KEY", request) ||
-    readServerEnv("VITE_SUPABASE_ANON_KEY", request) ||
-    readServerEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
-    readServerEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
-    readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request);
+  const anonKey = getSupabaseAnonOrServiceKey(request);
 
   if (!url || !anonKey) {
     throw new Error("Supabase configuration missing on server");
@@ -160,6 +166,93 @@ function cacheVerifiedUser(tokenHash: string, user: User, expiresAt: number) {
 
 const DANGEROUS_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+const TABLE_ALLOWED_COLUMNS: Record<string, ReadonlySet<string>> = {
+  diary_entries: new Set([
+    "id",
+    "user_id",
+    "title",
+    "content",
+    "mood",
+    "entry_date",
+    "folder_id",
+    "image_path",
+    "is_public",
+    "visibility",
+    "iv",
+    "word_count",
+    "music",
+    "music_artist",
+    "music_artwork_url",
+    "music_preview_url",
+    "music_track_id",
+    "music_track_name",
+    "created_at",
+    "updated_at",
+  ]),
+  diary_folders: new Set(["id", "user_id", "name", "parent_id", "created_at", "updated_at"]),
+  notes: new Set([
+    "id",
+    "user_id",
+    "title",
+    "content",
+    "folder_id",
+    "image_url",
+    "iv",
+    "tags",
+    "created_at",
+    "updated_at",
+  ]),
+  note_folders: new Set(["id", "user_id", "name", "parent_id", "created_at", "updated_at"]),
+  gallery_images: new Set([
+    "id",
+    "user_id",
+    "caption",
+    "caption_iv",
+    "iv",
+    "mime",
+    "storage_path",
+    "created_at",
+  ]),
+  chat_sessions: new Set([
+    "id",
+    "user_id",
+    "title",
+    "title_iv",
+    "created_at",
+    "last_message_at",
+    "updated_at",
+  ]),
+  chat_messages: new Set(["id", "user_id", "session_id", "role", "content", "iv", "created_at"]),
+  blog_posts: new Set([
+    "id",
+    "user_id",
+    "title",
+    "content",
+    "image_url",
+    "tags",
+    "notify_on_comment",
+    "music_artist",
+    "music_artwork_url",
+    "music_preview_url",
+    "music_track_id",
+    "music_track_name",
+    "created_at",
+    "updated_at",
+  ]),
+  blog_comments: new Set([
+    "id",
+    "user_id",
+    "post_id",
+    "parent_id",
+    "content",
+    "created_at",
+    "updated_at",
+  ]),
+  blog_likes: new Set(["id", "user_id", "post_id", "created_at"]),
+  comment_votes: new Set(["id", "user_id", "comment_id", "value", "created_at"]),
+  profiles: new Set(["id", "display_name", "tour_completed", "created_at", "updated_at"]),
+};
+
 function isTrustedMusicCdnUrl(value: unknown): value is string {
   if (typeof value !== "string" || !value.trim() || value.length > 1024) return false;
   try {
@@ -177,10 +270,12 @@ function isTrustedMusicCdnUrl(value: unknown): value is string {
   }
 }
 
-function sanitizeRecord(input: Record<string, unknown>): Record<string, unknown> {
+function sanitizeRecord(input: Record<string, unknown>, table?: string): Record<string, unknown> {
+  const allowedCols = table ? TABLE_ALLOWED_COLUMNS[table] : undefined;
   const clean: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(input)) {
     if (DANGEROUS_OBJECT_KEYS.has(k)) continue;
+    if (allowedCols && !allowedCols.has(k)) continue;
     if (k === "music_artwork_url" || k === "music_preview_url") {
       clean[k] = isTrustedMusicCdnUrl(v) ? v : null;
       continue;
@@ -287,12 +382,24 @@ const sqVerifyFailureBuckets = new Map<
 >();
 
 function extractClientIp(request: Request): string {
+  // Prefer edge/proxy-stamped headers over spoofable leftmost X-Forwarded-For entries
+  const edgeIp =
+    request.headers.get("cf-connecting-ip") ||
+    request.headers.get("x-vercel-forwarded-for") ||
+    request.headers.get("x-real-ip");
+  if (edgeIp && edgeIp.trim()) {
+    return edgeIp.split(",")[0].trim().slice(0, 64);
+  }
   const xff = request.headers.get("x-forwarded-for");
   if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first.slice(0, 64);
+    const parts = xff
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const rightmost = parts[parts.length - 1];
+    if (rightmost) return rightmost.slice(0, 64);
   }
-  return (request.headers.get("cf-connecting-ip") || "unknown-ip").slice(0, 64);
+  return "unknown-ip";
 }
 
 function checkSqChallengeLimit(key: string): boolean {
@@ -356,8 +463,33 @@ type SecurityPanelChallenge = {
   verifiedAt: number;
 };
 
+const MAX_SECURITY_PANEL_CHALLENGES = 2000;
+const MAX_SQ_MEM_STORE = 1000;
 const securityPanelChallenges = new Map<string, SecurityPanelChallenge>();
 const securityQuestionsMemStore = new Map<string, Record<string, unknown>>();
+
+function setSecurityPanelChallenge(userId: string, challenge: SecurityPanelChallenge) {
+  if (securityPanelChallenges.size >= MAX_SECURITY_PANEL_CHALLENGES) {
+    const now = Date.now();
+    for (const [k, v] of securityPanelChallenges) {
+      if (
+        now - Math.max(v.startedAt, v.verifiedAt) > 60 * 60_000 ||
+        securityPanelChallenges.size >= MAX_SECURITY_PANEL_CHALLENGES
+      ) {
+        securityPanelChallenges.delete(k);
+      }
+    }
+  }
+  securityPanelChallenges.set(userId, challenge);
+}
+
+function setSecurityQuestionsMem(key: string, record: Record<string, unknown>) {
+  if (securityQuestionsMemStore.size >= MAX_SQ_MEM_STORE) {
+    const oldest = securityQuestionsMemStore.keys().next().value;
+    if (oldest !== undefined) securityQuestionsMemStore.delete(oldest);
+  }
+  securityQuestionsMemStore.set(key, record);
+}
 
 async function fetchLiveSupabaseAuthUser(
   request: Request,
@@ -810,15 +942,18 @@ export const Route = createFileRoute("/api/storage-proxy")({
       OPTIONS: async ({ request }) => {
         const reqOrigin = request.headers.get("origin");
         const selfOrigin = new URL(request.url).origin;
-        const allowedOrigin = reqOrigin && reqOrigin === selfOrigin ? reqOrigin : selfOrigin;
+        const headers: Record<string, string> = {
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers":
+            "authorization, content-type, apikey, x-client-info, x-pv-dpop",
+          Vary: "Origin",
+        };
+        if (reqOrigin && reqOrigin === selfOrigin) {
+          headers["Access-Control-Allow-Origin"] = reqOrigin;
+        }
         return new Response(null, {
           status: 204,
-          headers: {
-            "Access-Control-Allow-Origin": allowedOrigin,
-            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "authorization, content-type, apikey, x-client-info",
-            Vary: "Origin",
-          },
+          headers,
         });
       },
 
@@ -831,12 +966,18 @@ export const Route = createFileRoute("/api/storage-proxy")({
           if (action === "b2-status") {
             const bearerToken = extractBearerToken(request);
             const adminClient = getAdminClient(request, bearerToken);
-            const user = await authenticateUser(request, adminClient);
-            if (!user) {
-              return new Response(JSON.stringify({ error: "Unauthorized" }), {
-                status: 401,
-                headers: JSON_SECURITY_HEADERS,
-              });
+            const authResult = await authenticateStorageRequest(request, adminClient);
+            if (!authResult.ok) {
+              return new Response(
+                JSON.stringify({ error: authResult.error, code: authResult.code }),
+                {
+                  status: authResult.status,
+                  headers: {
+                    ...JSON_SECURITY_HEADERS,
+                    "X-PV-Session-Error": authResult.code,
+                  },
+                },
+              );
             }
             const b2Config = await resolveB2Config(request);
             return new Response(
@@ -850,13 +991,20 @@ export const Route = createFileRoute("/api/storage-proxy")({
           if (action === "user-count") {
             const bearerToken = extractBearerToken(request);
             const adminClient = getAdminClient(request, bearerToken);
-            const user = await authenticateUser(request, adminClient);
-            if (!user) {
-              return new Response(JSON.stringify({ error: "Unauthorized" }), {
-                status: 401,
-                headers: JSON_SECURITY_HEADERS,
-              });
+            const authResult = await authenticateStorageRequest(request, adminClient);
+            if (!authResult.ok) {
+              return new Response(
+                JSON.stringify({ error: authResult.error, code: authResult.code }),
+                {
+                  status: authResult.status,
+                  headers: {
+                    ...JSON_SECURITY_HEADERS,
+                    "X-PV-Session-Error": authResult.code,
+                  },
+                },
+              );
             }
+            const user = authResult.user;
             if (!checkStorageRateLimit(`uc:${user.id}`)) {
               return new Response(JSON.stringify({ error: "Too many requests" }), {
                 status: 429,
@@ -875,10 +1023,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
             }
 
             let count: number | null = null;
-            const hasServiceRoleKey = Boolean(
-              readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
-              (typeof process !== "undefined" ? process.env.SUPABASE_SERVICE_ROLE_KEY : ""),
-            );
+            const hasServiceRoleKey = Boolean(getSupabaseSecretKey(request));
 
             if (hasServiceRoleKey) {
               try {
@@ -1124,7 +1269,61 @@ export const Route = createFileRoute("/api/storage-proxy")({
                     ? rec.created_at
                     : "";
             const ts = raw ? Date.parse(raw) : 0;
-            return Number.isNaN(ts) ? 0 : ts;
+            if (Number.isNaN(ts) || ts > Date.now() + 60_000) return -1;
+            return ts;
+          };
+
+          const canonicalizeSqRecord = (rec: Record<string, unknown>): string => {
+            if (rec.deleted === true) {
+              return JSON.stringify([
+                "deleted",
+                rec.user_id ?? "",
+                rec.email_hash ?? "",
+                rec.deleted_at ?? "",
+                rec.updated_at ?? "",
+              ]);
+            }
+            const qs = Array.isArray(rec.questions)
+              ? (rec.questions as Record<string, unknown>[]).map((q) => [
+                  q.id ?? "",
+                  q.question ?? "",
+                  q.salt ?? "",
+                  q.verifier ?? "",
+                ])
+              : [];
+            return JSON.stringify([
+              "active",
+              rec.user_id ?? "",
+              rec.email_hash ?? "",
+              qs,
+              rec.combined_salt ?? "",
+              rec.verifier_salt ?? "",
+              rec.combined_verifier ?? "",
+              rec.created_at ?? "",
+              rec.updated_at ?? "",
+              rec.expires_at ?? "",
+            ]);
+          };
+
+          const isTrustedSqCandidate = async (
+            cand: Record<string, unknown>,
+            isUserWritablePath: boolean,
+            hasTrustedServerRecord: boolean,
+          ): Promise<boolean> => {
+            if (extractSqRecordTs(cand) < 0) return false;
+            if (typeof cand._server_sig === "string") {
+              return verifyServerIntegrityRecord(
+                "security-questions",
+                canonicalizeSqRecord(cand),
+                cand._server_sig,
+                request,
+              );
+            }
+            // Never allow an unsigned user-writable blob to override a server-owned record
+            if (isUserWritablePath && hasTrustedServerRecord) {
+              return false;
+            }
+            return true;
           };
 
           const collectSecurityQuestionsCandidatesAtPath = async (
@@ -1190,13 +1389,13 @@ export const Route = createFileRoute("/api/storage-proxy")({
             let bestTs = -1;
             for (const cand of candidates) {
               const ts = extractSqRecordTs(cand);
-              if (!best || ts > bestTs) {
+              if (ts >= 0 && (!best || ts > bestTs)) {
                 best = cand;
                 bestTs = ts;
               }
             }
             if (best) {
-              securityQuestionsMemStore.set(objectPath, best);
+              setSecurityQuestionsMem(objectPath, best);
             }
             return best;
           };
@@ -1206,43 +1405,59 @@ export const Route = createFileRoute("/api/storage-proxy")({
             emailHash?: string;
             userScopedClient?: ReturnType<typeof getUserScopedClient> | null;
           }): Promise<{ record: Record<string, unknown> | null; isDeleted: boolean }> => {
-            const reads: Promise<Record<string, unknown>[]>[] = [];
-            if (params.userId) {
-              reads.push(
-                collectSecurityQuestionsCandidatesAtPath(
-                  `${params.userId}/security-questions.bin`,
-                  params.userScopedClient,
-                ),
-              );
-            }
-            if (params.emailHash) {
-              reads.push(
-                collectSecurityQuestionsCandidatesAtPath(
-                  `_security_questions/${params.emailHash}.bin`,
-                  params.userScopedClient,
-                ),
-              );
+            const [serverOnlyList, userWritableList] = await Promise.all([
+              params.emailHash
+                ? collectSecurityQuestionsCandidatesAtPath(
+                    `_security_questions/${params.emailHash}.bin`,
+                    null,
+                  )
+                : Promise.resolve([]),
+              params.userId
+                ? collectSecurityQuestionsCandidatesAtPath(
+                    `${params.userId}/security-questions.bin`,
+                    params.userScopedClient,
+                  )
+                : Promise.resolve([]),
+            ]);
+
+            const validServerCandidates: Record<string, unknown>[] = [];
+            for (const cand of serverOnlyList) {
+              if (
+                params.userId &&
+                typeof cand.user_id === "string" &&
+                cand.user_id &&
+                cand.user_id !== params.userId
+              ) {
+                continue;
+              }
+              if (await isTrustedSqCandidate(cand, false, false)) {
+                validServerCandidates.push(cand);
+              }
             }
 
-            const groups = await Promise.all(reads);
+            const hasServerRecord = validServerCandidates.length > 0;
+            const validUserCandidates: Record<string, unknown>[] = [];
+            for (const cand of userWritableList) {
+              if (
+                params.userId &&
+                typeof cand.user_id === "string" &&
+                cand.user_id &&
+                cand.user_id !== params.userId
+              ) {
+                continue;
+              }
+              if (await isTrustedSqCandidate(cand, true, hasServerRecord)) {
+                validUserCandidates.push(cand);
+              }
+            }
+
             let best: Record<string, unknown> | null = null;
             let bestTs = -1;
-
-            for (const list of groups) {
-              for (const cand of list) {
-                if (
-                  params.userId &&
-                  typeof cand.user_id === "string" &&
-                  cand.user_id &&
-                  cand.user_id !== params.userId
-                ) {
-                  continue;
-                }
-                const ts = extractSqRecordTs(cand);
-                if (!best || ts > bestTs) {
-                  best = cand;
-                  bestTs = ts;
-                }
+            for (const cand of [...validServerCandidates, ...validUserCandidates]) {
+              const ts = extractSqRecordTs(cand);
+              if (!best || ts > bestTs) {
+                best = cand;
+                bestTs = ts;
               }
             }
 
@@ -1251,10 +1466,10 @@ export const Route = createFileRoute("/api/storage-proxy")({
             }
 
             if (params.userId) {
-              securityQuestionsMemStore.set(`${params.userId}/security-questions.bin`, best);
+              setSecurityQuestionsMem(`${params.userId}/security-questions.bin`, best);
             }
             if (params.emailHash) {
-              securityQuestionsMemStore.set(`_security_questions/${params.emailHash}.bin`, best);
+              setSecurityQuestionsMem(`_security_questions/${params.emailHash}.bin`, best);
             }
 
             if (best.deleted === true) {
@@ -1268,7 +1483,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
             payloadObj: Record<string, unknown>,
             userScopedClient?: ReturnType<typeof getUserScopedClient> | null,
           ): Promise<void> => {
-            securityQuestionsMemStore.set(objectPath, payloadObj);
+            setSecurityQuestionsMem(objectPath, payloadObj);
             const serialized = JSON.stringify(payloadObj);
             const bytes = new TextEncoder().encode(serialized);
             const blob = new Blob([bytes], { type: "application/octet-stream" });
@@ -1564,6 +1779,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
               b2Config,
               adminClient,
               userClient,
+              request,
             });
 
             const nowMs = Date.now();
@@ -1601,6 +1817,14 @@ export const Route = createFileRoute("/api/storage-proxy")({
               );
 
               if (hasValidSq && sqRecord) {
+                // Invalidate the temporary pre-challenge session so no unused JWT stays active
+                await fetch(`${sbUrl}/auth/v1/logout?scope=local`, {
+                  method: "POST",
+                  headers: {
+                    apikey: sbKey,
+                    Authorization: `Bearer ${authData.session.access_token}`,
+                  },
+                }).catch(() => {});
                 return new Response(
                   JSON.stringify({
                     requireSecurityQuestions: true,
@@ -1725,6 +1949,13 @@ export const Route = createFileRoute("/api/storage-proxy")({
             if (!allMatch) {
               recordSqVerifyFailure(`ip:${clientIp}`);
               recordSqVerifyFailure(`em:${emailHash}`);
+              await fetch(`${sbUrl}/auth/v1/logout?scope=local`, {
+                method: "POST",
+                headers: {
+                  apikey: sbKey,
+                  Authorization: `Bearer ${authData.session.access_token}`,
+                },
+              }).catch(() => {});
               return new Response(
                 JSON.stringify({
                   verified: false,
@@ -1745,6 +1976,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
               b2Config,
               adminClient,
               userClient,
+              request,
             });
 
             lockoutState.sqSignInVerifiedAt = nowMs;
@@ -1755,6 +1987,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
               b2Config,
               adminClient,
               userClient,
+              request,
               updateMetadata: (patch) =>
                 updateLiveSupabaseAuthUserMetadata(request, authData.session.access_token, patch),
             });
@@ -1875,6 +2108,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
               b2Config,
               adminClient,
               userClient,
+              request,
             });
             if (lockoutState.requireSecurityQuestionsOnSignIn) {
               lockoutState.sqSignInVerifiedAt = Date.now();
@@ -1885,6 +2119,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
                 b2Config,
                 adminClient,
                 userClient,
+                request,
                 updateMetadata: (patch) =>
                   updateLiveSupabaseAuthUserMetadata(request, bearerToken, patch),
               });
@@ -1906,6 +2141,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
               b2Config,
               adminClient,
               userClient,
+              request,
             });
             let hasSq = false;
             if (lockoutState.requireSecurityQuestionsOnSignIn) {
@@ -1947,6 +2183,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
                 b2Config,
                 adminClient,
                 userClient,
+                request,
               }),
               readLatestSecurityQuestionsRecord({
                 userId: user.id,
@@ -2038,9 +2275,18 @@ export const Route = createFileRoute("/api/storage-proxy")({
               b2Config,
               adminClient,
               userClient,
+              request,
               updateMetadata: (patch) =>
                 updateLiveSupabaseAuthUserMetadata(request, bearerToken, patch),
             });
+
+            if (actionResult !== "warn") {
+              // Enforce forced sign-out server-side so a stolen token cannot ignore the client sign_out directive
+              revokeTokenHash(authSession.tokenHash);
+              revokeSessionKey(authSession.sessionKey);
+              verifiedUserProfileCache.delete(authSession.tokenHash);
+              securityPanelChallenges.delete(user.id);
+            }
 
             return new Response(
               JSON.stringify({
@@ -2067,6 +2313,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
               b2Config,
               adminClient,
               userClient,
+              request,
             });
 
             if (state.lockedUntil > nowMs) {
@@ -2150,6 +2397,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
               b2Config,
               adminClient,
               userClient,
+              request,
               updateMetadata: (patch) =>
                 updateLiveSupabaseAuthUserMetadata(request, bearerToken, patch),
             });
@@ -2162,6 +2410,116 @@ export const Route = createFileRoute("/api/storage-proxy")({
               { status: 200, headers: JSON_SECURITY_HEADERS },
             );
           }
+
+          const verifyFreshEmailLinkProof = async (
+            challenge: SecurityPanelChallenge | null,
+            claims: ParsedJwtClaims,
+            nowMs: number,
+          ): Promise<{ verified: boolean; liveSignInStr?: string; liveUpdatedAt?: string }> => {
+            // 1. Check live Supabase JWT `amr` claim for a fresh email OTP / magiclink / recovery sign-in
+            if (Array.isArray(claims.amr)) {
+              for (const entry of claims.amr) {
+                const method = typeof entry?.method === "string" ? entry.method.toLowerCase() : "";
+                const tsMs = typeof entry?.timestamp === "number" ? entry.timestamp * 1000 : 0;
+                if (
+                  (method === "otp" || method === "magiclink" || method === "recovery") &&
+                  tsMs > 0 &&
+                  nowMs - tsMs < 15 * 60_000 &&
+                  (!challenge || tsMs >= challenge.startedAt - 60_000)
+                ) {
+                  return { verified: true };
+                }
+              }
+            }
+
+            // 2. Fallback: verify live Supabase auth user record shows a fresh email-link sign-in
+            const liveUser = await fetchLiveSupabaseAuthUser(request, bearerToken);
+            if (!liveUser) return { verified: false };
+
+            const liveSignInStr = liveUser.last_sign_in_at || "";
+            const liveSignInMs = Date.parse(liveSignInStr) || 0;
+            const confirmSentMs = Date.parse(liveUser.confirmation_sent_at || "") || 0;
+            const recoverySentMs = Date.parse(liveUser.recovery_sent_at || "") || 0;
+            const latestEmailSentMs = Math.max(confirmSentMs, recoverySentMs);
+
+            if (challenge && nowMs - challenge.startedAt < 30 * 60_000) {
+              if (
+                liveSignInStr &&
+                liveSignInStr !== challenge.baselineLastSignInAt &&
+                liveSignInMs >= challenge.startedAt - 60_000
+              ) {
+                return {
+                  verified: true,
+                  liveSignInStr,
+                  liveUpdatedAt: liveUser.updated_at || "",
+                };
+              }
+            }
+
+            if (
+              latestEmailSentMs > 0 &&
+              nowMs - latestEmailSentMs < 20 * 60_000 &&
+              liveSignInMs >= latestEmailSentMs - 1000
+            ) {
+              return {
+                verified: true,
+                liveSignInStr,
+                liveUpdatedAt: liveUser.updated_at || "",
+              };
+            }
+
+            return { verified: false };
+          };
+
+          const hasVerifiedSecurityPanelSession = async (nowMs: number): Promise<boolean> => {
+            let challenge = securityPanelChallenges.get(user.id) || null;
+            if (!challenge && b2Config) {
+              const stored = await readSecurityQuestionsBlob(
+                `_security_panel_challenge/${user.id}.bin`,
+              );
+              if (stored && typeof stored.userId === "string" && stored.userId === user.id) {
+                challenge = {
+                  userId: user.id,
+                  startedAt: Number(stored.startedAt) || 0,
+                  baselineLastSignInAt: String(stored.baselineLastSignInAt || ""),
+                  baselineUpdatedAt: String(stored.baselineUpdatedAt || ""),
+                  verifiedAt: Number(stored.verifiedAt) || 0,
+                };
+                setSecurityPanelChallenge(user.id, challenge);
+              }
+            }
+            if (
+              challenge &&
+              challenge.verifiedAt > 0 &&
+              nowMs - challenge.verifiedAt < 15 * 60_000
+            ) {
+              return true;
+            }
+            const proof = await verifyFreshEmailLinkProof(challenge, authSession.claims, nowMs);
+            if (proof.verified) {
+              const updated: SecurityPanelChallenge = {
+                userId: user.id,
+                startedAt: challenge?.startedAt || nowMs,
+                baselineLastSignInAt:
+                  proof.liveSignInStr ||
+                  challenge?.baselineLastSignInAt ||
+                  user.last_sign_in_at ||
+                  "",
+                baselineUpdatedAt:
+                  proof.liveUpdatedAt || challenge?.baselineUpdatedAt || user.updated_at || "",
+                verifiedAt: nowMs,
+              };
+              setSecurityPanelChallenge(user.id, updated);
+              if (b2Config) {
+                await writeSecurityQuestionsBlob(
+                  `_security_panel_challenge/${user.id}.bin`,
+                  updated as unknown as Record<string, unknown>,
+                ).catch(() => {});
+              }
+              return true;
+            }
+            return false;
+          };
 
           if (action === "security-questions-save") {
             const rawText = await request.text().catch(() => "");
@@ -2236,9 +2594,31 @@ export const Route = createFileRoute("/api/storage-proxy")({
             const sixMonthsMs = 180 * 24 * 60 * 60 * 1000;
             const emailHash = user.email ? await hashEmailIdentifier(user.email) : "";
             const userClient = bearerToken ? getUserScopedClient(request, bearerToken) : null;
-            if (bearerToken) {
-              verifiedTokenCache.delete(bearerToken);
+
+            // Replacing already-configured security questions requires fresh Security Panel verification
+            const existingSq = await readLatestSecurityQuestionsRecord({
+              userId: user.id,
+              emailHash,
+              userScopedClient: userClient,
+            });
+            const hasExistingSq = Boolean(
+              existingSq.record &&
+              Array.isArray(existingSq.record.questions) &&
+              existingSq.record.questions.length === 3 &&
+              typeof existingSq.record.combined_verifier === "string" &&
+              existingSq.record.combined_verifier.length > 0,
+            );
+            if (hasExistingSq && !(await hasVerifiedSecurityPanelSession(nowMs))) {
+              return new Response(
+                JSON.stringify({
+                  error:
+                    "Fresh email verification in the Security Panel is required to change existing security questions.",
+                }),
+                { status: 403, headers: JSON_SECURITY_HEADERS },
+              );
             }
+
+            verifiedUserProfileCache.delete(authSession.tokenHash);
             const createdAtIso = new Date(nowMs).toISOString();
             const expiresAtIso = new Date(nowMs + sixMonthsMs).toISOString();
             const sanitizedPayload: Record<string, unknown> = {
@@ -2254,6 +2634,11 @@ export const Route = createFileRoute("/api/storage-proxy")({
               updated_at: createdAtIso,
               expires_at: expiresAtIso,
             };
+            sanitizedPayload._server_sig = await signServerIntegrityRecord(
+              "security-questions",
+              canonicalizeSqRecord(sanitizedPayload),
+              request,
+            );
 
             const safeMetaRecord = {
               version: 1,
@@ -2306,12 +2691,20 @@ export const Route = createFileRoute("/api/storage-proxy")({
           }
 
           if (action === "security-questions-delete") {
-            const nowIso = new Date().toISOString();
+            const nowMs = Date.now();
+            if (!(await hasVerifiedSecurityPanelSession(nowMs))) {
+              return new Response(
+                JSON.stringify({
+                  error:
+                    "Fresh email verification in the Security Panel is required to remove security questions.",
+                }),
+                { status: 403, headers: JSON_SECURITY_HEADERS },
+              );
+            }
+            const nowIso = new Date(nowMs).toISOString();
             const emailHash = user.email ? await hashEmailIdentifier(user.email) : "";
             const userClient = bearerToken ? getUserScopedClient(request, bearerToken) : null;
-            if (bearerToken) {
-              verifiedTokenCache.delete(bearerToken);
-            }
+            verifiedUserProfileCache.delete(authSession.tokenHash);
 
             const tombstonePayload: Record<string, unknown> = {
               version: 1,
@@ -2321,6 +2714,11 @@ export const Route = createFileRoute("/api/storage-proxy")({
               deleted_at: nowIso,
               updated_at: nowIso,
             };
+            tombstonePayload._server_sig = await signServerIntegrityRecord(
+              "security-questions",
+              canonicalizeSqRecord(tombstonePayload),
+              request,
+            );
 
             await Promise.all([
               writeSecurityQuestionsBlob(
@@ -2409,7 +2807,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
               baselineUpdatedAt: liveUser?.updated_at || user.updated_at || "",
               verifiedAt: 0,
             };
-            securityPanelChallenges.set(user.id, challenge);
+            setSecurityPanelChallenge(user.id, challenge);
             if (b2Config) {
               await writeSecurityQuestionsBlob(
                 `_security_panel_challenge/${user.id}.bin`,
@@ -2421,66 +2819,6 @@ export const Route = createFileRoute("/api/storage-proxy")({
               headers: JSON_SECURITY_HEADERS,
             });
           }
-
-          const verifyFreshEmailLinkProof = async (
-            challenge: SecurityPanelChallenge | null,
-            claims: ParsedJwtClaims,
-            nowMs: number,
-          ): Promise<{ verified: boolean; liveSignInStr?: string; liveUpdatedAt?: string }> => {
-            // 1. Check live Supabase JWT `amr` claim for a fresh email OTP / magiclink / recovery sign-in
-            if (Array.isArray(claims.amr)) {
-              for (const entry of claims.amr) {
-                const method = typeof entry?.method === "string" ? entry.method.toLowerCase() : "";
-                const tsMs = typeof entry?.timestamp === "number" ? entry.timestamp * 1000 : 0;
-                if (
-                  (method === "otp" || method === "magiclink" || method === "recovery") &&
-                  tsMs > 0 &&
-                  nowMs - tsMs < 15 * 60_000 &&
-                  (!challenge || tsMs >= challenge.startedAt - 60_000)
-                ) {
-                  return { verified: true };
-                }
-              }
-            }
-
-            // 2. Fallback: verify live Supabase auth user record shows a fresh email-link sign-in
-            const liveUser = await fetchLiveSupabaseAuthUser(request, bearerToken);
-            if (!liveUser) return { verified: false };
-
-            const liveSignInStr = liveUser.last_sign_in_at || "";
-            const liveSignInMs = Date.parse(liveSignInStr) || 0;
-            const confirmSentMs = Date.parse(liveUser.confirmation_sent_at || "") || 0;
-            const recoverySentMs = Date.parse(liveUser.recovery_sent_at || "") || 0;
-            const latestEmailSentMs = Math.max(confirmSentMs, recoverySentMs);
-
-            if (challenge && nowMs - challenge.startedAt < 30 * 60_000) {
-              if (
-                liveSignInStr &&
-                liveSignInStr !== challenge.baselineLastSignInAt &&
-                liveSignInMs >= challenge.startedAt - 60_000
-              ) {
-                return {
-                  verified: true,
-                  liveSignInStr,
-                  liveUpdatedAt: liveUser.updated_at || "",
-                };
-              }
-            }
-
-            if (
-              latestEmailSentMs > 0 &&
-              nowMs - latestEmailSentMs < 20 * 60_000 &&
-              liveSignInMs >= latestEmailSentMs - 1000
-            ) {
-              return {
-                verified: true,
-                liveSignInStr,
-                liveUpdatedAt: liveUser.updated_at || "",
-              };
-            }
-
-            return { verified: false };
-          };
 
           if (action === "security-panel-challenge-complete") {
             const nowMs = Date.now();
@@ -2523,7 +2861,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
                 proof.liveUpdatedAt || existing?.baselineUpdatedAt || user.updated_at || "",
               verifiedAt: nowMs,
             };
-            securityPanelChallenges.set(user.id, updated);
+            setSecurityPanelChallenge(user.id, updated);
             if (b2Config) {
               await writeSecurityQuestionsBlob(
                 `_security_panel_challenge/${user.id}.bin`,
@@ -2537,63 +2875,8 @@ export const Route = createFileRoute("/api/storage-proxy")({
           }
 
           if (action === "security-panel-challenge-status") {
-            const nowMs = Date.now();
-            let challenge = securityPanelChallenges.get(user.id) || null;
-            if (!challenge && b2Config) {
-              const stored = await readSecurityQuestionsBlob(
-                `_security_panel_challenge/${user.id}.bin`,
-              );
-              if (stored && typeof stored.userId === "string" && stored.userId === user.id) {
-                challenge = {
-                  userId: user.id,
-                  startedAt: Number(stored.startedAt) || 0,
-                  baselineLastSignInAt: String(stored.baselineLastSignInAt || ""),
-                  baselineUpdatedAt: String(stored.baselineUpdatedAt || ""),
-                  verifiedAt: Number(stored.verifiedAt) || 0,
-                };
-                securityPanelChallenges.set(user.id, challenge);
-              }
-            }
-
-            if (
-              challenge &&
-              challenge.verifiedAt > 0 &&
-              nowMs - challenge.verifiedAt < 15 * 60_000
-            ) {
-              return new Response(JSON.stringify({ verified: true }), {
-                status: 200,
-                headers: JSON_SECURITY_HEADERS,
-              });
-            }
-
-            const proof = await verifyFreshEmailLinkProof(challenge, authSession.claims, nowMs);
-            if (proof.verified) {
-              const updated: SecurityPanelChallenge = {
-                userId: user.id,
-                startedAt: challenge?.startedAt || nowMs,
-                baselineLastSignInAt:
-                  proof.liveSignInStr ||
-                  challenge?.baselineLastSignInAt ||
-                  user.last_sign_in_at ||
-                  "",
-                baselineUpdatedAt:
-                  proof.liveUpdatedAt || challenge?.baselineUpdatedAt || user.updated_at || "",
-                verifiedAt: nowMs,
-              };
-              securityPanelChallenges.set(user.id, updated);
-              if (b2Config) {
-                await writeSecurityQuestionsBlob(
-                  `_security_panel_challenge/${user.id}.bin`,
-                  updated as unknown as Record<string, unknown>,
-                ).catch(() => {});
-              }
-              return new Response(JSON.stringify({ verified: true }), {
-                status: 200,
-                headers: JSON_SECURITY_HEADERS,
-              });
-            }
-
-            return new Response(JSON.stringify({ verified: false }), {
+            const verified = await hasVerifiedSecurityPanelSession(Date.now());
+            return new Response(JSON.stringify({ verified }), {
               status: 200,
               headers: JSON_SECURITY_HEADERS,
             });
@@ -2874,15 +3157,15 @@ export const Route = createFileRoute("/api/storage-proxy")({
 
             const safeRows =
               table === "profiles"
-                ? mergedRows.map((r) => {
-                    const clean = { ...r };
-                    delete clean._b2_updated_at;
-                    delete clean.user_id;
-                    if (clean.id !== user.id) {
-                      delete clean.tour_completed;
-                    }
-                    return clean;
-                  })
+                ? mergedRows.map((r) => ({
+                    id: r.id,
+                    display_name: r.display_name ?? null,
+                    created_at: r.created_at ?? null,
+                    updated_at: r.updated_at ?? null,
+                    ...(r.id === user.id
+                      ? { tour_completed: Boolean(r.tour_completed ?? false) }
+                      : {}),
+                  }))
                 : isB2CommunityTable(table)
                   ? mergedRows.map((r) => {
                       const clean = { ...r };
@@ -2964,7 +3247,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
 
                 for (const rawItem of inputList) {
                   if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
-                  const item = sanitizeRecord(rawItem);
+                  const item = sanitizeRecord(rawItem, table);
                   // Deduplicate blog_likes by (post_id, user_id) and comment_votes by (comment_id, user_id)
                   if (table === "blog_likes" && typeof item.post_id === "string") {
                     for (const [existingId, existingRow] of rowsById.entries()) {
@@ -3087,7 +3370,7 @@ export const Route = createFileRoute("/api/storage-proxy")({
               } else if (mutateMethod === "PATCH") {
                 const patchObj =
                   parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody)
-                    ? sanitizeRecord(parsedBody as Record<string, unknown>)
+                    ? sanitizeRecord(parsedBody as Record<string, unknown>, table)
                     : {};
                 const safePatch: Record<string, unknown> = { ...patchObj };
                 delete safePatch.user_id;

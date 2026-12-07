@@ -168,23 +168,44 @@ export async function sendVaultLockoutEmail(params: {
   if (webhookUrl) {
     try {
       const parsedWebhook = new URL(webhookUrl);
-      const host = parsedWebhook.hostname.toLowerCase();
-      const isPrivateHost =
+      const rawHost = parsedWebhook.hostname.toLowerCase();
+      const host =
+        rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+      const isPrivateOrInternalHost =
+        !host ||
         host === "localhost" ||
-        host === "127.0.0.1" ||
-        host === "::1" ||
+        host.endsWith(".localhost") ||
+        host.endsWith(".local") ||
+        host.endsWith(".internal") ||
+        host === "metadata.google.internal" ||
         host === "0.0.0.0" ||
-        host === "169.254.169.254" ||
+        host === "::" ||
+        host === "::1" ||
+        host.startsWith("127.") ||
         host.startsWith("10.") ||
         host.startsWith("192.168.") ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+        host.startsWith("169.254.") ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+        /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
+        host.startsWith("fc") ||
+        host.startsWith("fd") ||
+        host.startsWith("fe8") ||
+        host.startsWith("fe9") ||
+        host.startsWith("fea") ||
+        host.startsWith("feb") ||
+        host.startsWith("::ffff:") ||
+        /^\d+$/.test(host);
       if (
-        (parsedWebhook.protocol === "https:" || parsedWebhook.protocol === "http:") &&
-        !isPrivateHost
+        parsedWebhook.protocol === "https:" &&
+        !parsedWebhook.username &&
+        !parsedWebhook.password &&
+        !isPrivateOrInternalHost
       ) {
         const res = await fetch(parsedWebhook.toString(), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          redirect: "error",
+          signal: AbortSignal.timeout(8000),
           body: JSON.stringify({
             event: "vault_locked_out",
             to: cleanEmail,

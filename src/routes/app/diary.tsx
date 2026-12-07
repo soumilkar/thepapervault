@@ -44,6 +44,7 @@ import { AppSelect } from "@/components/AppSelect";
 import { useBrowserDraft } from "@/lib/browser-drafts";
 import { type DiaryMetricRow } from "@/lib/diary-metrics";
 import { transcribeHandwritingFile } from "@/lib/handwriting-ocr";
+import { mergeTranscribedText } from "@/lib/voice-transcription-utils";
 import { VoiceNoteList } from "@/components/VoiceNotePlayer";
 import {
   useVoiceNoteRecorder,
@@ -805,10 +806,16 @@ function DiaryPage() {
     draftScope: "diary:new",
     vaultKey: key,
     enabled: !!key && !isPublic,
-    onUploaded: (attachment) => {
+    onUploaded: (attachment, transcript) => {
       setDraftVoiceNotes((prev) =>
         prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
       );
+      if (transcript) {
+        setDraft((current) => ({
+          ...current,
+          content: mergeTranscribedText(current.content, transcript),
+        }));
+      }
     },
   });
 
@@ -909,22 +916,29 @@ function DiaryPage() {
         onSubmit={async (e) => {
           e.preventDefault();
           let pendingAttachment: VoiceNoteAttachment | null = null;
+          let pendingTranscript = "";
           if (!isPublic && voiceRecorder.hasDraft) {
-            pendingAttachment = await voiceRecorder.finishAndSave();
+            const savedVoice = await voiceRecorder.finishAndSave();
+            pendingAttachment = savedVoice?.attachment ?? null;
+            pendingTranscript = savedVoice?.transcript ?? "";
           }
           const nextVoiceNotes = isPublic
             ? []
             : pendingAttachment
               ? [...draftVoiceNotes.filter((v) => v.id !== pendingAttachment.id), pendingAttachment]
               : draftVoiceNotes;
-          if (content.trim() || (!isPublic && nextVoiceNotes.length > 0)) {
+          const nextContent =
+            !isPublic && pendingTranscript
+              ? mergeTranscribedText(content, pendingTranscript)
+              : content;
+          if (nextContent.trim() || (!isPublic && nextVoiceNotes.length > 0)) {
             const browserNow = getBrowserNow();
             create.mutate({
               id: crypto.randomUUID(),
               entryDate: browserNow.localDate,
               createdAt: browserNow.iso,
               title,
-              content,
+              content: nextContent,
               mood,
               isPublic,
               folderId,
@@ -1324,10 +1338,13 @@ const DiaryCard = memo(function DiaryCard({
     draftScope: `diary:${e.id}`,
     vaultKey: cryptoKey,
     enabled: editing && !e.is_public && !!cryptoKey,
-    onUploaded: (attachment) => {
+    onUploaded: (attachment, transcript) => {
       setEVoiceNotes((prev) =>
         prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
       );
+      if (transcript) {
+        setEContent((prev) => mergeTranscribedText(prev, transcript));
+      }
     },
   });
 
@@ -1500,8 +1517,11 @@ const DiaryCard = memo(function DiaryCard({
                     disabled={cardVoiceRecorder.status === "saving"}
                     onClick={async () => {
                       let pendingAttachment: VoiceNoteAttachment | null = null;
+                      let pendingTranscript = "";
                       if (!e.is_public && cardVoiceRecorder.hasDraft) {
-                        pendingAttachment = await cardVoiceRecorder.finishAndSave();
+                        const savedVoice = await cardVoiceRecorder.finishAndSave();
+                        pendingAttachment = savedVoice?.attachment ?? null;
+                        pendingTranscript = savedVoice?.transcript ?? "";
                       }
                       const nextVoiceNotes = e.is_public
                         ? []
@@ -1511,11 +1531,15 @@ const DiaryCard = memo(function DiaryCard({
                               pendingAttachment,
                             ]
                           : eVoiceNotes;
+                      const nextContent =
+                        !e.is_public && pendingTranscript
+                          ? mergeTranscribedText(eContent, pendingTranscript)
+                          : eContent;
                       const removed = pendingRemovedVoiceNotesRef.current;
                       pendingRemovedVoiceNotesRef.current = [];
                       onSave(e.id, !e.is_public, {
                         title: eTitle,
-                        content: eContent,
+                        content: nextContent,
                         mood: eMood,
                         folder_id: eFolder,
                         music: eMusic,

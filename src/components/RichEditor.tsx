@@ -42,8 +42,18 @@ function sanitizeLinkUrl(rawUrl: string): string {
 
 function sanitizeUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
+  if (!trimmed || hasControlChars(trimmed)) return "";
   if (trimmed.startsWith("blob:")) {
-    return trimmed.replace(/"/g, "%22").replace(/'/g, "%27");
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "blob:") return "";
+      if (typeof window !== "undefined" && !trimmed.startsWith(`blob:${window.location.origin}/`)) {
+        return "";
+      }
+      return parsed.href.replace(/"/g, "%22").replace(/'/g, "%27");
+    } catch {
+      return "";
+    }
   }
   return sanitizeLinkUrl(trimmed);
 }

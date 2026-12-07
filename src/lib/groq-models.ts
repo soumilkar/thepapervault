@@ -19,6 +19,8 @@ export const DEFAULT_VISION_MODELS = [
   "meta-llama/llama-4-maverick-17b-128e-instruct",
 ] as const;
 
+export const DEFAULT_STT_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3"] as const;
+
 interface GroqCatalogModel {
   id: string;
   active?: boolean;
@@ -258,4 +260,49 @@ export async function getGroqVisionModels(apiKey: string, envOverride?: string):
   }
 
   return result.length > 0 ? result : [...DEFAULT_VISION_MODELS];
+}
+
+/**
+ * Returns an ordered, deduplicated list of Groq Whisper STT models to try:
+ * 1. Optional `envOverride` (`GROQ_STT_MODEL`) if configured.
+ * 2. Fast-path curated models (`whisper-large-v3-turbo`, `whisper-large-v3`) with zero cold-start lookup delay.
+ * 3. Any additional active Whisper models from Groq's catalog (only fetched if defaults are unavailable).
+ */
+export async function getGroqSttModels(apiKey: string, envOverride?: string): Promise<string[]> {
+  const result: string[] = [];
+  const pushUnique = (id?: string) => {
+    const clean = id?.trim();
+    if (!clean || isModelMarkedDeprecated(clean)) return;
+    if (!result.includes(clean)) result.push(clean);
+  };
+
+  if (envOverride) {
+    for (const part of envOverride.split(",")) {
+      pushUnique(part);
+    }
+  }
+
+  for (const preferred of DEFAULT_STT_MODELS) {
+    pushUnique(preferred);
+  }
+
+  // Only hit /v1/models if defaults were deprecated or catalog is already warm in memory
+  const hasWarmCatalog = Boolean(cachedCatalogIds && Date.now() < catalogExpiresAt);
+  if (result.length === 0 || hasWarmCatalog) {
+    const catalog = await fetchLiveGroqCatalog(apiKey);
+    if (catalog) {
+      const discoveredStt = catalog
+        .filter((m) => m.id.toLowerCase().includes("whisper"))
+        .sort((a, b) => {
+          const aTurbo = a.id.toLowerCase().includes("turbo") ? 1 : 0;
+          const bTurbo = b.id.toLowerCase().includes("turbo") ? 1 : 0;
+          return bTurbo - aTurbo;
+        });
+      for (const m of discoveredStt) {
+        pushUnique(m.id);
+      }
+    }
+  }
+
+  return result.length > 0 ? result : [...DEFAULT_STT_MODELS];
 }
