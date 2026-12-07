@@ -383,6 +383,27 @@ describe("Anti-Session-Hijacking & DPoP Device Binding", () => {
       },
     });
     assert.equal(isCrossSiteApiRequest(legitSameOrigin), false);
+
+    // Reverse proxy that rewrites Host to localhost:3000 without X-Forwarded-Host:
+    // browser-enforced `Sec-Fetch-Site: same-origin` must still be allowed.
+    const reverseProxiedSameOrigin = new Request("http://localhost:3000/api/storage-proxy", {
+      method: "POST",
+      headers: {
+        origin: "https://ais-dev-example.run.app",
+        host: "localhost:3000",
+        "sec-fetch-site": "same-origin",
+      },
+    });
+    assert.equal(isCrossSiteApiRequest(reverseProxiedSameOrigin), false);
+
+    const forwardedHostAllowed = new Request("http://localhost:3000/api/storage-proxy", {
+      method: "POST",
+      headers: {
+        origin: "https://custom.domain.example",
+        forwarded: 'for=203.0.113.1;proto=https;host="custom.domain.example"',
+      },
+    });
+    assert.equal(isCrossSiteApiRequest(forwardedHostAllowed), false);
   });
 });
 

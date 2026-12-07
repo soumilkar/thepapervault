@@ -143,17 +143,28 @@ export async function getOrCreateDeviceBinding(): Promise<StoredDeviceBinding | 
   if (cachedBinding) return cachedBinding;
   if (bindingLoadPromise) return bindingLoadPromise;
 
+  const loadOrInit = async (): Promise<StoredDeviceBinding | null> => {
+    const existing = await readBindingFromIdb();
+    if (existing) {
+      cachedBinding = existing;
+      return existing;
+    }
+    const created = await generateDeviceBinding();
+    cachedBinding = created;
+    await writeBindingToIdb(created).catch(() => {});
+    return created;
+  };
+
   bindingLoadPromise = (async () => {
     try {
-      const existing = await readBindingFromIdb();
-      if (existing) {
-        cachedBinding = existing;
-        return existing;
+      const locks =
+        typeof navigator !== "undefined"
+          ? (navigator as Navigator & { locks?: LockManager }).locks
+          : undefined;
+      if (locks && typeof locks.request === "function") {
+        return await locks.request("papervault-dpop-keygen-v1", loadOrInit);
       }
-      const created = await generateDeviceBinding();
-      cachedBinding = created;
-      await writeBindingToIdb(created).catch(() => {});
-      return created;
+      return await loadOrInit();
     } catch {
       return null;
     } finally {

@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { memo, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { getFreshAccessToken } from "@/lib/offline-supabase";
+import { boundApiFetch } from "@/lib/session-binding";
 import {
   BookOpen,
   Image as ImageIcon,
@@ -79,7 +80,7 @@ function Dashboard() {
           try {
             const token = await getFreshAccessToken();
             if (token) {
-              const res = await fetch("/api/storage-proxy?action=user-count", {
+              const res = await boundApiFetch("/api/storage-proxy?action=user-count", {
                 headers: { Authorization: `Bearer ${token}` },
               });
               if (res.ok) {

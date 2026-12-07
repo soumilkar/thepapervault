@@ -6,7 +6,7 @@
 
 import { getBrowserNow } from "@/lib/browser-time";
 import { boundApiFetch } from "@/lib/session-binding";
-import { createSupabaseOpaqueKeySafeFetch } from "@/lib/supabase-fetch";
+import { createSupabaseOpaqueKeySafeFetch, isOpaqueSupabaseApiKey } from "@/lib/supabase-fetch";
 
 const DB_NAME = "papervault_offline_v1";
 const DB_VERSION = 1;
@@ -1502,9 +1502,8 @@ export const offlineAwareSupabaseFetch: typeof fetch = async (input, init) => {
 
       if (navigator.onLine) {
         try {
-          const authHeader =
-            req.headers.get("authorization") || req.headers.get("Authorization") || "";
-          const proxyRes = await quickFetch(
+          let authHeader = await resolveRequestAuthHeader(req.headers);
+          let proxyRes = await quickFetch(
             `/api/storage-proxy?action=remove&bucket=${encodeURIComponent(bucket)}`,
             {
               method: "POST",
@@ -1516,6 +1515,21 @@ export const offlineAwareSupabaseFetch: typeof fetch = async (input, init) => {
             },
             6000,
           );
+          if (proxyRes.status === 401) {
+            authHeader = await resolveRequestAuthHeader(req.headers, true);
+            proxyRes = await quickFetch(
+              `/api/storage-proxy?action=remove&bucket=${encodeURIComponent(bucket)}`,
+              {
+                method: "POST",
+                headers: {
+                  authorization: authHeader,
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify(bodyJson),
+              },
+              6000,
+            );
+          }
           if (proxyRes.ok) return proxyRes;
         } catch {
           // Queue below
@@ -1549,9 +1563,8 @@ export const offlineAwareSupabaseFetch: typeof fetch = async (input, init) => {
 
       if (navigator.onLine) {
         try {
-          const authHeader =
-            req.headers.get("authorization") || req.headers.get("Authorization") || "";
-          const proxyRes = await quickFetch(
+          let authHeader = await resolveRequestAuthHeader(req.headers);
+          let proxyRes = await quickFetch(
             `/api/storage-proxy?action=sign&bucket=${encodeURIComponent(bucket)}`,
             {
               method: "POST",
@@ -1563,6 +1576,21 @@ export const offlineAwareSupabaseFetch: typeof fetch = async (input, init) => {
             },
             5000,
           );
+          if (proxyRes.status === 401) {
+            authHeader = await resolveRequestAuthHeader(req.headers, true);
+            proxyRes = await quickFetch(
+              `/api/storage-proxy?action=sign&bucket=${encodeURIComponent(bucket)}`,
+              {
+                method: "POST",
+                headers: {
+                  authorization: authHeader,
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify(bodyJson),
+              },
+              5000,
+            );
+          }
           if (proxyRes.ok) {
             return proxyRes;
           }
@@ -1890,7 +1918,27 @@ export const offlineAwareSupabaseFetch: typeof fetch = async (input, init) => {
         if (reqClone.method.toUpperCase() === "HEAD") {
           return null;
         }
-        const res = await quickFetch(reqClone, undefined, timeoutMs);
+        const directAuthHeader = await resolveRequestAuthHeader(reqClone.headers);
+        const bearerMatch = /^Bearer\s+(.+)$/i.exec(directAuthHeader.trim());
+        const hasRealUserJwt = Boolean(bearerMatch?.[1] && !isOpaqueSupabaseApiKey(bearerMatch[1]));
+        const isCommunityReadableTable =
+          isPublicDiaryFeed ||
+          table === "blog_posts" ||
+          table === "blog_comments" ||
+          table === "blog_likes" ||
+          table === "comment_votes" ||
+          table === "profiles";
+        // Never issue an unauthenticated anon PostgREST read for private RLS-protected tables,
+        // which returns HTTP 200 [] and would wipe local IndexedDB rows during reconciliation.
+        if (!hasRealUserJwt && !isCommunityReadableTable) {
+          return null;
+        }
+        const directHeaders = new Headers(reqClone.headers);
+        if (hasRealUserJwt) {
+          directHeaders.set("Authorization", directAuthHeader);
+        }
+        const authedDirectReq = new Request(reqClone, { headers: directHeaders });
+        const res = await quickFetch(authedDirectReq, undefined, timeoutMs);
         if (!res.ok) return null;
         const data = await res.json().catch(() => null);
         const selectParam = url.searchParams.get("select") || "*";
@@ -1992,18 +2040,33 @@ export const offlineAwareSupabaseFetch: typeof fetch = async (input, init) => {
               return buildPostgrestResponse(freshFiltered, method, req.headers, 200);
             }
 
-            const res = await quickFetch(req.clone(), undefined, 5000);
+            const fallbackAuthHeader = await resolveRequestAuthHeader(req.headers);
+            const fallbackBearer = /^Bearer\s+(.+)$/i.exec(fallbackAuthHeader.trim());
+            const hasFallbackJwt = Boolean(
+              fallbackBearer?.[1] && !isOpaqueSupabaseApiKey(fallbackBearer[1]),
+            );
+            const fallbackHeaders = new Headers(req.headers);
+            if (hasFallbackJwt) {
+              fallbackHeaders.set("Authorization", fallbackAuthHeader);
+            }
+            const res = await quickFetch(
+              new Request(req.clone(), { headers: fallbackHeaders }),
+              undefined,
+              5000,
+            );
             if (res.ok) {
-              markTableHydrated(syncScopeKey);
-              markTableHydrated(table);
+              if (hasFallbackJwt) {
+                markTableHydrated(syncScopeKey);
+                markTableHydrated(table);
+              }
               if (method === "GET") {
                 const cloned = res.clone();
                 void cloned
                   .json()
                   .then((data) => {
-                    if (Array.isArray(data)) {
+                    if (Array.isArray(data) && data.length > 0) {
                       void idbPutMany(table, data as Record<string, unknown>[]);
-                    } else if (data && typeof data === "object") {
+                    } else if (data && typeof data === "object" && !Array.isArray(data)) {
                       void idbPutMany(table, [data as Record<string, unknown>]);
                     }
                   })

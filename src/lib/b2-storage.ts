@@ -152,26 +152,31 @@ export async function resolveB2Config(request?: Request): Promise<B2Config | nul
   const bucket =
     readServerEnv("B2_BUCKET_NAME", request) ||
     readServerEnv("BACKBLAZE_BUCKET_NAME", request) ||
-    readServerEnv("R2_BUCKET_NAME", request);
+    readServerEnv("R2_BUCKET_NAME", request) ||
+    (typeof process !== "undefined" ? cleanEnvValue(process.env.B2_BUCKET_NAME || "") : "");
 
   const keyId =
     readServerEnv("B2_KEY_ID", request) ||
     readServerEnv("B2_ACCESS_KEY_ID", request) ||
     readServerEnv("BACKBLAZE_KEY_ID", request) ||
-    readServerEnv("R2_ACCESS_KEY_ID", request);
+    readServerEnv("R2_ACCESS_KEY_ID", request) ||
+    (typeof process !== "undefined" ? cleanEnvValue(process.env.B2_KEY_ID || "") : "");
 
   const applicationKey =
     readServerEnv("B2_APPLICATION_KEY", request) ||
     readServerEnv("B2_SECRET_ACCESS_KEY", request) ||
     readServerEnv("BACKBLAZE_APPLICATION_KEY", request) ||
-    readServerEnv("R2_SECRET_ACCESS_KEY", request);
+    readServerEnv("R2_SECRET_ACCESS_KEY", request) ||
+    (typeof process !== "undefined" ? cleanEnvValue(process.env.B2_APPLICATION_KEY || "") : "");
 
   if (!bucket || !keyId || !applicationKey) {
     return null;
   }
 
   let rawEndpoint =
-    readServerEnv("B2_ENDPOINT", request) || readServerEnv("BACKBLAZE_ENDPOINT", request);
+    readServerEnv("B2_ENDPOINT", request) ||
+    readServerEnv("BACKBLAZE_ENDPOINT", request) ||
+    (typeof process !== "undefined" ? cleanEnvValue(process.env.B2_ENDPOINT || "") : "");
 
   if (!rawEndpoint) {
     const r2AccountId = readServerEnv("R2_ACCOUNT_ID", request);
@@ -408,25 +413,35 @@ function isBlockedInternalObjectPath(path: string): boolean {
   );
 }
 
-async function getDerivedProxySigningKey(request?: Request): Promise<string> {
-  const rawSecret =
+function resolveServerSigningSecret(request?: Request): string {
+  const fromDynamic =
     readServerEnv("PROXY_SIGNING_SECRET", request) ||
     readServerEnv("B2_APPLICATION_KEY", request) ||
     readServerEnv("SUPABASE_SECRET_KEY", request) ||
     readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
-    readServerEnv("GROQ_API_KEY", request) ||
-    runtimeFallbackSecret;
+    readServerEnv("GROQ_API_KEY", request);
+  if (fromDynamic) return fromDynamic;
+
+  if (typeof process !== "undefined") {
+    const fromStatic =
+      process.env.PROXY_SIGNING_SECRET ||
+      process.env.B2_APPLICATION_KEY ||
+      process.env.SUPABASE_SECRET_KEY ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.GROQ_API_KEY ||
+      "";
+    if (fromStatic) return cleanEnvValue(fromStatic);
+  }
+  return runtimeFallbackSecret;
+}
+
+async function getDerivedProxySigningKey(request?: Request): Promise<string> {
+  const rawSecret = resolveServerSigningSecret(request);
   return toHex(await hmacSha256(rawSecret, "papervault:proxy-download-signing-key:v2"));
 }
 
 async function getDerivedServerIntegrityKey(domain: string, request?: Request): Promise<string> {
-  const rawSecret =
-    readServerEnv("PROXY_SIGNING_SECRET", request) ||
-    readServerEnv("B2_APPLICATION_KEY", request) ||
-    readServerEnv("SUPABASE_SECRET_KEY", request) ||
-    readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
-    readServerEnv("GROQ_API_KEY", request) ||
-    runtimeFallbackSecret;
+  const rawSecret = resolveServerSigningSecret(request);
   return toHex(await hmacSha256(rawSecret, `papervault:integrity:${domain}:v1`));
 }
 

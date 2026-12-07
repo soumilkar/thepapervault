@@ -3,6 +3,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useVault } from "@/lib/vault";
 import { decryptText, encryptText } from "@/lib/crypto";
 import { getFreshAccessToken } from "@/lib/offline-supabase";
+import { boundApiFetch } from "@/lib/session-binding";
 
 export type GalleryFolder = {
   id: string;
@@ -160,7 +161,7 @@ async function writeEncrypted(
     try {
       const token = await getFreshAccessToken();
       if (token) {
-        const res = await fetch(
+        const res = await boundApiFetch(
           `/api/storage-proxy?action=upload&bucket=${encodeURIComponent(BUCKET)}&path=${encodeURIComponent(storagePath(userId))}&upsert=true`,
           {
             method: "POST",
@@ -191,7 +192,7 @@ async function fetchRemoteGalleryFolders(
   try {
     const token = await getFreshAccessToken();
     if (token) {
-      const directRes = await fetch(
+      const directRes = await boundApiFetch(
         `/api/storage-proxy?action=download&bucket=${encodeURIComponent(BUCKET)}&path=${encodeURIComponent(storagePath(userId))}&_t=${Date.now()}`,
         {
           headers: { Authorization: `Bearer ${token}` },

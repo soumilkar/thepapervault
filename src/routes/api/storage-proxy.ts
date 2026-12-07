@@ -3150,6 +3150,9 @@ export const Route = createFileRoute("/api/storage-proxy")({
                     B2_COMMUNITY_SCOPE,
                     "public_diary_entries",
                   ).catch(() => null);
+                  if (!b2Doc && !sbPubOk) {
+                    return null;
+                  }
                   const { mergedDoc, needsB2Save } = mergeB2AndSupabaseRows(
                     B2_COMMUNITY_SCOPE,
                     "public_diary_entries",
@@ -3162,6 +3165,13 @@ export const Route = createFileRoute("/api/storage-proxy")({
                   return mergedDoc.rows;
                 },
               );
+
+              if (pubMerged === null) {
+                return new Response(JSON.stringify({ error: "Database query failed" }), {
+                  status: 502,
+                  headers: JSON_SECURITY_HEADERS,
+                });
+              }
 
               const anonymized = pubMerged
                 .filter((r) => r.is_public === true && !r.iv && r.user_id !== user.id)
@@ -3218,6 +3228,9 @@ export const Route = createFileRoute("/api/storage-proxy")({
             let diaryDeletedIds: Record<string, string> = {};
             const mergedRows = await withUserTableLock(storeScope, table, async () => {
               const b2Doc = await b2GetTableStore(b2Config, storeScope, table).catch(() => null);
+              if (!b2Doc && !sbResult.ok) {
+                return null;
+              }
               const { mergedDoc, needsB2Save, expiredSessionIds } = mergeB2AndSupabaseRows(
                 storeScope,
                 table,
@@ -3231,6 +3244,13 @@ export const Route = createFileRoute("/api/storage-proxy")({
               }
               return mergedDoc.rows;
             });
+
+            if (mergedRows === null) {
+              return new Response(JSON.stringify({ error: "Database query failed" }), {
+                status: 502,
+                headers: JSON_SECURITY_HEADERS,
+              });
+            }
 
             if (table === "diary_entries") {
               void syncPublicDiaryEntriesToCommunityStore(

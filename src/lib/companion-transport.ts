@@ -236,14 +236,27 @@ function readTransportEnv(key: string, request?: Request): string {
 }
 
 function resolveServerTransportSecret(request?: Request): string {
-  return (
+  const fromDynamic =
     readTransportEnv("PROXY_SIGNING_SECRET", request) ||
     readTransportEnv("SUPABASE_SECRET_KEY", request) ||
     readTransportEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
     readTransportEnv("GROQ_API_KEY", request) ||
-    readTransportEnv("B2_APPLICATION_KEY", request) ||
-    ""
-  );
+    readTransportEnv("B2_APPLICATION_KEY", request);
+  if (fromDynamic) return fromDynamic;
+
+  // Static `process.env.*` accesses allow Vite `define` (`serverDefines`) to
+  // substitute build-time secrets on serverless runtimes where dynamic `process.env[k]` is empty.
+  if (typeof process !== "undefined") {
+    const fromStatic =
+      process.env.PROXY_SIGNING_SECRET ||
+      process.env.SUPABASE_SECRET_KEY ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.GROQ_API_KEY ||
+      process.env.B2_APPLICATION_KEY ||
+      "";
+    if (fromStatic) return cleanSupabaseEnvValue(fromStatic);
+  }
+  return "";
 }
 
 async function deriveDeterministicServerIdentity(

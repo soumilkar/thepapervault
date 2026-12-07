@@ -246,6 +246,14 @@ export function isCrossSiteApiRequest(request: Request): boolean {
     return true;
   }
 
+  // `Sec-Fetch-Site` is a browser-enforced forbidden Fetch Metadata header that
+  // cross-site JavaScript cannot forge. When a reverse proxy (Cloud Run, Vercel,
+  // Cloudflare) rewrites the upstream `Host` header to an internal host like
+  // `localhost:3000`, `Sec-Fetch-Site: same-origin` authoritatively proves same-origin.
+  if (fetchSite === "same-origin") {
+    return false;
+  }
+
   try {
     const originUrl = new URL(origin);
     const reqUrl = new URL(request.url);
@@ -258,6 +266,16 @@ export function isCrossSiteApiRequest(request: Request): boolean {
       ?.trim()
       .toLowerCase();
     if (fwdHost) allowedHosts.add(fwdHost);
+    const origHost = (request.headers.get("x-original-host") || "")
+      .split(",")[0]
+      ?.trim()
+      .toLowerCase();
+    if (origHost) allowedHosts.add(origHost);
+    const forwardedHeader = request.headers.get("forwarded") || "";
+    const fwdMatch = /host="?([^";,\s]+)"?/i.exec(forwardedHeader);
+    if (fwdMatch?.[1]) {
+      allowedHosts.add(fwdMatch[1].trim().toLowerCase());
+    }
 
     return !allowedHosts.has(originUrl.host.toLowerCase());
   } catch {
