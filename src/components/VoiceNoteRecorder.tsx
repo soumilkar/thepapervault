@@ -14,8 +14,14 @@ import {
   type EncryptedVoiceSegment,
   type VoiceNoteAttachment,
 } from "@/lib/voice-notes";
-import { prewarmCompanionTransportKey } from "@/lib/companion-transport";
-import { transcribeVoiceAudioBlob } from "@/lib/voice-transcription";
+import {
+  prewarmVoiceTranscriptionTransport,
+  transcribeVoiceAudioBlob,
+} from "@/lib/voice-transcription";
+import {
+  MAX_SINGLE_SHOT_TRANSCRIBE_BYTES,
+  sanitizeTranscribedText,
+} from "@/lib/voice-transcription-utils";
 import { useVoiceAutoTranscribePref } from "@/lib/voice-transcription-pref";
 import { VAULT_LOCKED_EVENT } from "@/lib/vault";
 
@@ -25,11 +31,82 @@ type LocalSegment = {
   encrypted: EncryptedVoiceSegment;
 };
 
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike | undefined;
+}
+
+interface SpeechRecognitionEventLike {
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike | undefined;
+  };
+}
+
+interface SpeechRecognitionErrorEventLike {
+  error?: string;
+}
+
+interface SpeechRecognitionInstance {
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  lang: string;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionInstance;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
+  if (typeof window === "undefined") return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionConstructor;
+    webkitSpeechRecognition?: SpeechRecognitionConstructor;
+  };
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+}
+
+function createVoiceMediaRecorder(stream: MediaStream, mimeType: string): MediaRecorder {
+  const voiceBitrate = 32_000; // Crisp speech (~240 KB/min) for much faster uploads and transcription
+  if (mimeType) {
+    try {
+      return new MediaRecorder(stream, { mimeType, audioBitsPerSecond: voiceBitrate });
+    } catch {
+      try {
+        return new MediaRecorder(stream, { mimeType });
+      } catch {
+        // fall through to browser default
+      }
+    }
+  }
+  try {
+    return new MediaRecorder(stream, { audioBitsPerSecond: voiceBitrate });
+  } catch {
+    return new MediaRecorder(stream);
+  }
+}
+
 export type VoiceRecorderStatus = "idle" | "recording" | "paused" | "saving";
 
 export type VoiceSaveResult = {
   attachment: VoiceNoteAttachment;
   transcript: string;
+  replacedLiveTranscript: string;
+};
+
+export type VoiceTranscribeProgress = {
+  done: number;
+  total: number;
 };
 
 export type VoiceRecorderController = {
@@ -40,6 +117,8 @@ export type VoiceRecorderController = {
   previewLoading: boolean;
   hasDraft: boolean;
   autoTranscribe: boolean;
+  liveTranscript: string;
+  transcribeProgress: VoiceTranscribeProgress | null;
   setAutoTranscribe: (enabled: boolean) => void;
   toggleAutoTranscribe: () => void;
   toggleMic: () => void;
@@ -59,25 +138,31 @@ export function useVoiceNoteRecorder({
   vaultKey,
   enabled = true,
   onUploaded,
+  onLiveTranscript,
 }: {
   userId: string;
   draftScope: string;
   vaultKey: CryptoKey | null;
   enabled?: boolean;
-  onUploaded?: (attachment: VoiceNoteAttachment, transcript: string) => void;
+  onUploaded?: (
+    attachment: VoiceNoteAttachment,
+    transcript: string,
+    replacedLiveTranscript: string,
+  ) => void;
+  onLiveTranscript?: (liveText: string) => void;
 }): VoiceRecorderController {
   const [status, setStatus] = useState<VoiceRecorderStatus>("idle");
   const [elapsedMs, setElapsedMs] = useState(0);
   const [levels, setLevels] = useState<number[]>(IDLE_LEVELS);
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [autoTranscribe, setAutoTranscribe] = useVoiceAutoTranscribePref();
+  const [liveTranscript, setLiveTranscript] = useState("");
+  const [transcribeProgress, setTranscribeProgress] = useState<VoiceTranscribeProgress | null>(
+    null,
+  );
+  const [autoTranscribe, setAutoTranscribePref] = useVoiceAutoTranscribePref();
   const autoTranscribeRef = useRef(autoTranscribe);
   autoTranscribeRef.current = autoTranscribe;
-
-  const toggleAutoTranscribe = useCallback(() => {
-    setAutoTranscribe(!autoTranscribeRef.current);
-  }, [setAutoTranscribe]);
 
   const segmentsRef = useRef<LocalSegment[]>([]);
   const baseDurationMsRef = useRef(0);
@@ -95,6 +180,16 @@ export function useVoiceNoteRecorder({
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const previewUrlRef = useRef<string | null>(null);
 
+  // Live word-by-word transcription state (strictly disabled when autoTranscribe is Off)
+  const speechRecRef = useRef<SpeechRecognitionInstance | null>(null);
+  const speechRestartTimeoutRef = useRef<number | null>(null);
+  const rollingPreviewIntervalRef = useRef<number | null>(null);
+  const rollingPreviewInFlightRef = useRef(false);
+  const liveCommittedRef = useRef("");
+  const liveSessionFinalRef = useRef("");
+  const liveInterimRef = useRef("");
+  const liveTranscriptRef = useRef("");
+
   const mountedRef = useRef(true);
   const isStartingRef = useRef(false);
   const recordingRequestIdRef = useRef(0);
@@ -105,10 +200,245 @@ export function useVoiceNoteRecorder({
   const onUploadedRef = useRef(onUploaded);
   onUploadedRef.current = onUploaded;
 
+  const onLiveTranscriptRef = useRef(onLiveTranscript);
+  onLiveTranscriptRef.current = onLiveTranscript;
+
   const setStatusSync = useCallback((next: VoiceRecorderStatus) => {
     statusRef.current = next;
     setStatus(next);
   }, []);
+
+  const emitLiveTranscript = useCallback((rawText: string) => {
+    const clean = sanitizeTranscribedText(rawText);
+    if (clean === liveTranscriptRef.current) return;
+    liveTranscriptRef.current = clean;
+    setLiveTranscript(clean);
+    onLiveTranscriptRef.current?.(clean);
+  }, []);
+
+  const clearLiveTranscript = useCallback((notifyParent = true) => {
+    liveCommittedRef.current = "";
+    liveSessionFinalRef.current = "";
+    liveInterimRef.current = "";
+    const hadText = liveTranscriptRef.current.length > 0;
+    liveTranscriptRef.current = "";
+    setLiveTranscript("");
+    if (notifyParent && hadText) {
+      onLiveTranscriptRef.current?.("");
+    }
+  }, []);
+
+  const stopLiveRecognition = useCallback(
+    (commitPending = false) => {
+      if (speechRestartTimeoutRef.current !== null) {
+        window.clearTimeout(speechRestartTimeoutRef.current);
+        speechRestartTimeoutRef.current = null;
+      }
+      if (rollingPreviewIntervalRef.current !== null) {
+        window.clearInterval(rollingPreviewIntervalRef.current);
+        rollingPreviewIntervalRef.current = null;
+      }
+
+      const rec = speechRecRef.current;
+      speechRecRef.current = null;
+      if (rec) {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        try {
+          rec.stop();
+        } catch {
+          try {
+            rec.abort();
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      if (commitPending) {
+        const merged = sanitizeTranscribedText(
+          [liveCommittedRef.current, liveSessionFinalRef.current, liveInterimRef.current]
+            .filter(Boolean)
+            .join(" "),
+        );
+        liveCommittedRef.current = merged;
+        liveSessionFinalRef.current = "";
+        liveInterimRef.current = "";
+        if (merged) {
+          emitLiveTranscript(merged);
+        }
+      } else {
+        liveSessionFinalRef.current = "";
+        liveInterimRef.current = "";
+      }
+    },
+    [emitLiveTranscript],
+  );
+
+  const startLiveRecognition = useCallback(() => {
+    // Privacy invariant: NEVER capture or stream speech text when autoTranscribe is Off
+    if (!autoTranscribeRef.current || statusRef.current !== "recording") return;
+    stopLiveRecognition(false);
+
+    const SpeechCtor = getSpeechRecognitionCtor();
+    if (SpeechCtor) {
+      const launchSession = () => {
+        if (
+          !mountedRef.current ||
+          statusRef.current !== "recording" ||
+          !autoTranscribeRef.current
+        ) {
+          return;
+        }
+        try {
+          const rec = new SpeechCtor();
+          rec.continuous = true;
+          rec.interimResults = true;
+          rec.maxAlternatives = 1;
+          if (typeof navigator !== "undefined" && navigator.language) {
+            rec.lang = navigator.language;
+          }
+
+          liveSessionFinalRef.current = "";
+          liveInterimRef.current = "";
+          let fatalError = false;
+
+          rec.onresult = (ev) => {
+            if (!autoTranscribeRef.current || statusRef.current !== "recording") return;
+            const finals: string[] = [];
+            const interims: string[] = [];
+            const results = ev.results;
+            for (let i = 0; i < results.length; i++) {
+              const res = results[i];
+              const transcript = res?.[0]?.transcript?.trim();
+              if (!transcript) continue;
+              if (res.isFinal) {
+                finals.push(transcript);
+              } else {
+                interims.push(transcript);
+              }
+            }
+            liveSessionFinalRef.current = finals.join(" ");
+            liveInterimRef.current = interims.join(" ");
+            const combined = [
+              liveCommittedRef.current,
+              liveSessionFinalRef.current,
+              liveInterimRef.current,
+            ]
+              .filter(Boolean)
+              .join(" ");
+            emitLiveTranscript(combined);
+          };
+
+          rec.onerror = (ev) => {
+            const code = ev?.error || "";
+            if (
+              code === "not-allowed" ||
+              code === "service-not-allowed" ||
+              code === "audio-capture" ||
+              code === "language-not-supported"
+            ) {
+              fatalError = true;
+            }
+          };
+
+          rec.onend = () => {
+            if (speechRecRef.current === rec) {
+              speechRecRef.current = null;
+            }
+            // Preserve finalized text from this Web Speech session across automatic restarts
+            const merged = sanitizeTranscribedText(
+              [liveCommittedRef.current, liveSessionFinalRef.current].filter(Boolean).join(" "),
+            );
+            liveCommittedRef.current = merged;
+            liveSessionFinalRef.current = "";
+            liveInterimRef.current = "";
+
+            if (
+              !fatalError &&
+              mountedRef.current &&
+              statusRef.current === "recording" &&
+              autoTranscribeRef.current
+            ) {
+              speechRestartTimeoutRef.current = window.setTimeout(() => {
+                speechRestartTimeoutRef.current = null;
+                launchSession();
+              }, 140);
+            }
+          };
+
+          speechRecRef.current = rec;
+          rec.start();
+        } catch {
+          speechRecRef.current = null;
+        }
+      };
+
+      launchSession();
+      return;
+    }
+
+    // Fallback for browsers without Web Speech API (e.g. Firefox): periodic encrypted Whisper preview while speaking
+    rollingPreviewIntervalRef.current = window.setInterval(() => {
+      if (
+        !mountedRef.current ||
+        statusRef.current !== "recording" ||
+        !autoTranscribeRef.current ||
+        rollingPreviewInFlightRef.current ||
+        (typeof navigator !== "undefined" && !navigator.onLine)
+      ) {
+        return;
+      }
+      const chunks = activeChunksRef.current;
+      if (chunks.length === 0) return;
+      const snapBlob = new Blob(chunks, { type: activeMimeRef.current });
+      if (snapBlob.size < 4000 || snapBlob.size > MAX_SINGLE_SHOT_TRANSCRIBE_BYTES) return;
+
+      rollingPreviewInFlightRef.current = true;
+      void transcribeVoiceAudioBlob(snapBlob)
+        .then((partial) => {
+          if (
+            !mountedRef.current ||
+            statusRef.current !== "recording" ||
+            !autoTranscribeRef.current
+          ) {
+            return;
+          }
+          const combined = [liveCommittedRef.current, partial].filter(Boolean).join(" ");
+          if (combined.trim()) {
+            emitLiveTranscript(combined);
+          }
+        })
+        .catch(() => {
+          // Silent fallback: final save will transcribe full audio cleanly
+        })
+        .finally(() => {
+          rollingPreviewInFlightRef.current = false;
+        });
+    }, 8000);
+  }, [emitLiveTranscript, stopLiveRecognition]);
+
+  const setAutoTranscribe = useCallback(
+    (nextEnabled: boolean) => {
+      autoTranscribeRef.current = nextEnabled;
+      setAutoTranscribePref(nextEnabled);
+      if (!nextEnabled) {
+        stopLiveRecognition(false);
+        clearLiveTranscript(true);
+      } else {
+        prewarmVoiceTranscriptionTransport();
+        if (statusRef.current === "recording") {
+          startLiveRecognition();
+        }
+      }
+    },
+    [clearLiveTranscript, setAutoTranscribePref, startLiveRecognition, stopLiveRecognition],
+  );
+
+  const toggleAutoTranscribe = useCallback(() => {
+    setAutoTranscribe(!autoTranscribeRef.current);
+  }, [setAutoTranscribe]);
 
   const stopPreviewAudio = useCallback(() => {
     if (previewAudioRef.current) {
@@ -184,6 +514,7 @@ export function useVoiceNoteRecorder({
   // Stop an active MediaRecorder cleanly, immediately release microphone hardware, encrypt segment, and persist to IndexedDB
   const stopActiveSegment = useCallback(async (): Promise<void> => {
     recordingRequestIdRef.current += 1;
+    stopLiveRecognition(true);
     const rec = mediaRecorderRef.current;
     mediaRecorderRef.current = null;
 
@@ -249,7 +580,7 @@ export function useVoiceNoteRecorder({
         }
       }
     }
-  }, [cleanupHardware]);
+  }, [cleanupHardware, stopLiveRecognition]);
 
   // Restore any securely cached incomplete voice recording for the active (userId, draftScope)
   useEffect(() => {
@@ -257,6 +588,9 @@ export function useVoiceNoteRecorder({
 
     const resetAndHydrate = async () => {
       stopPreviewAudio();
+      stopLiveRecognition(false);
+      clearLiveTranscript(false);
+      setTranscribeProgress(null);
 
       // If recording was running for a previous scope, finalize & cache it before switching
       if (mediaRecorderRef.current) {
@@ -301,6 +635,8 @@ export function useVoiceNoteRecorder({
     vaultKey,
     enabled,
     stopPreviewAudio,
+    stopLiveRecognition,
+    clearLiveTranscript,
     stopActiveSegment,
     cleanupHardware,
     setStatusSync,
@@ -324,6 +660,9 @@ export function useVoiceNoteRecorder({
       recordingRequestIdRef.current += 1;
       isStartingRef.current = false;
       stopPreviewAudio();
+      stopLiveRecognition(false);
+      clearLiveTranscript(false);
+      setTranscribeProgress(null);
       if (mediaRecorderRef.current) {
         const rec = mediaRecorderRef.current;
         mediaRecorderRef.current = null;
@@ -351,6 +690,7 @@ export function useVoiceNoteRecorder({
       window.removeEventListener("pagehide", flushOnHide);
       window.removeEventListener(VAULT_LOCKED_EVENT, wipeOnVaultLock);
       flushOnHide();
+      stopLiveRecognition(false);
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
         try {
           mediaRecorderRef.current.stop();
@@ -362,7 +702,14 @@ export function useVoiceNoteRecorder({
       cleanupHardware();
       stopPreviewAudio();
     };
-  }, [cleanupHardware, persistSnapshotToIndexedDB, setStatusSync, stopPreviewAudio]);
+  }, [
+    cleanupHardware,
+    clearLiveTranscript,
+    persistSnapshotToIndexedDB,
+    setStatusSync,
+    stopLiveRecognition,
+    stopPreviewAudio,
+  ]);
 
   const startRecording = useCallback(async () => {
     // Strictly on-demand: only ever invoked from an explicit Mic button click.
@@ -417,9 +764,7 @@ export function useVoiceNoteRecorder({
       mediaStreamRef.current = stream;
 
       const mimeType = pickSupportedAudioMimeType();
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      const recorder = createVoiceMediaRecorder(stream, mimeType);
 
       activeMimeRef.current = recorder.mimeType || mimeType || "audio/webm";
       activeChunksRef.current = [];
@@ -467,10 +812,11 @@ export function useVoiceNoteRecorder({
         // Audio level visualizer is optional
       }
 
-      recorder.start(2000);
+      recorder.start(1500);
       setStatusSync("recording");
       if (autoTranscribeRef.current) {
-        prewarmCompanionTransportKey("/api/voice-transcribe");
+        prewarmVoiceTranscriptionTransport();
+        startLiveRecognition();
       }
 
       // Smooth timer update
@@ -503,7 +849,14 @@ export function useVoiceNoteRecorder({
     } finally {
       isStartingRef.current = false;
     }
-  }, [enabled, stopPreviewAudio, cleanupHardware, persistSnapshotToIndexedDB, setStatusSync]);
+  }, [
+    enabled,
+    stopPreviewAudio,
+    cleanupHardware,
+    persistSnapshotToIndexedDB,
+    setStatusSync,
+    startLiveRecognition,
+  ]);
 
   const pause = useCallback(() => {
     if (statusRef.current !== "recording") return;
@@ -570,6 +923,9 @@ export function useVoiceNoteRecorder({
     recordingRequestIdRef.current += 1;
     isStartingRef.current = false;
     stopPreviewAudio();
+    stopLiveRecognition(false);
+    clearLiveTranscript(true);
+    setTranscribeProgress(null);
     const { userId: uId, draftScope: scope } = scopeRef.current;
 
     if (mediaRecorderRef.current) {
@@ -588,7 +944,7 @@ export function useVoiceNoteRecorder({
     setElapsedMs(0);
     setStatusSync("idle");
     await deleteEncryptedVoiceDraft(uId, scope);
-  }, [cleanupHardware, setStatusSync, stopPreviewAudio]);
+  }, [cleanupHardware, clearLiveTranscript, setStatusSync, stopLiveRecognition, stopPreviewAudio]);
 
   const finishAndSave = useCallback(async (): Promise<VoiceSaveResult | null> => {
     const { userId: uId, draftScope: scope, vaultKey: vKey } = scopeRef.current;
@@ -605,7 +961,10 @@ export function useVoiceNoteRecorder({
 
     stopPreviewAudio();
     const wasRecording = statusRef.current === "recording";
+    stopLiveRecognition(true);
+    const priorLiveTranscript = liveTranscriptRef.current;
     setStatusSync("saving");
+    setTranscribeProgress(null);
 
     try {
       if (wasRecording) {
@@ -613,6 +972,7 @@ export function useVoiceNoteRecorder({
       }
       if (segmentsRef.current.length === 0) {
         setStatusSync("idle");
+        setTranscribeProgress(null);
         await deleteEncryptedVoiceDraft(uId, scope);
         return null;
       }
@@ -624,24 +984,35 @@ export function useVoiceNoteRecorder({
       let transcript = "";
 
       if (shouldTranscribe) {
-        // Run encrypted storage upload and post-quantum encrypted transcription simultaneously for lowest latency
+        // Run encrypted storage upload and post-quantum encrypted chunked transcription simultaneously
         const [uploadRes, transcribeRes] = await Promise.allSettled([
           uploadEncryptedVoiceNote(uId, vKey, combined.blob, combined.durationMs),
-          transcribeVoiceAudioBlob(combined.blob),
+          transcribeVoiceAudioBlob(combined.blob, {
+            onProgress: (done, total) => {
+              if (mountedRef.current) {
+                setTranscribeProgress({ done, total });
+              }
+            },
+          }),
         ]);
         if (uploadRes.status === "rejected") {
           throw uploadRes.reason;
         }
         attachment = uploadRes.value;
         if (transcribeRes.status === "fulfilled") {
-          transcript = transcribeRes.value.trim();
+          const whisperText = transcribeRes.value.trim();
+          transcript = whisperText || priorLiveTranscript;
         } else {
-          transcript = "";
+          transcript = priorLiveTranscript;
           const reason =
             transcribeRes.reason instanceof Error
               ? transcribeRes.reason.message
-              : "Voice note saved, but auto-transcription failed";
-          toast.error(reason);
+              : "Voice note saved, but transcription failed";
+          if (priorLiveTranscript) {
+            toast.message("Saved with live transcript — click Transcribe on the clip to refine");
+          } else {
+            toast.error(`${reason} — you can retry from the voice clip`);
+          }
         }
       } else {
         // Opted out: never send audio to any transcription API or AI — strictly client-side encrypted storage only
@@ -653,16 +1024,25 @@ export function useVoiceNoteRecorder({
       segmentsRef.current = [];
       baseDurationMsRef.current = 0;
       setElapsedMs(0);
+      setTranscribeProgress(null);
+      clearLiveTranscript(false);
       setStatusSync("idle");
 
-      onUploadedRef.current?.(attachment, transcript);
-      return { attachment, transcript };
+      onUploadedRef.current?.(attachment, transcript, priorLiveTranscript);
+      return { attachment, transcript, replacedLiveTranscript: priorLiveTranscript };
     } catch (err) {
+      setTranscribeProgress(null);
       toast.error(err instanceof Error ? err.message : "Failed to save voice note");
       setStatusSync(segmentsRef.current.length > 0 ? "paused" : "idle");
       return null;
     }
-  }, [setStatusSync, stopActiveSegment, stopPreviewAudio]);
+  }, [
+    clearLiveTranscript,
+    setStatusSync,
+    stopActiveSegment,
+    stopLiveRecognition,
+    stopPreviewAudio,
+  ]);
 
   return {
     status,
@@ -672,6 +1052,8 @@ export function useVoiceNoteRecorder({
     previewLoading,
     hasDraft: status === "recording" || status === "paused" || status === "saving",
     autoTranscribe,
+    liveTranscript,
+    transcribeProgress,
     setAutoTranscribe,
     toggleAutoTranscribe,
     toggleMic,
@@ -737,136 +1119,136 @@ export function VoiceRecorderBar({ recorder }: { recorder: VoiceRecorderControll
   const isRecording = recorder.status === "recording";
   const isPaused = recorder.status === "paused";
   const isSaving = recorder.status === "saving";
+  const progress = recorder.transcribeProgress;
 
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-border/70 bg-secondary/25 px-4 py-2 sm:px-6">
-      <div className="flex min-w-0 items-center gap-2.5">
-        <span
-          aria-hidden="true"
-          className={`size-2 shrink-0 rounded-full ${
-            isRecording
-              ? "animate-pulse bg-destructive"
-              : isSaving
-                ? "animate-pulse bg-primary"
-                : "bg-accent"
-          }`}
-        />
+    <div className="border-b border-border/70 bg-secondary/25 px-4 py-2 sm:px-6">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-5 shrink-0 items-center gap-0.5" aria-hidden="true">
+            {recorder.levels.map((lvl, idx) => (
+              <span
+                key={idx}
+                className={`w-0.5 rounded-full transition-all duration-100 ${
+                  isRecording ? "bg-destructive/85" : "bg-sepia/50"
+                } ${BAR_HEIGHT_CLASSES[isRecording ? lvl : 0]}`}
+              />
+            ))}
+          </div>
 
-        <div className="flex h-5 items-center gap-0.5" aria-hidden="true">
-          {recorder.levels.map((lvl, idx) => (
-            <span
-              key={idx}
-              className={`w-0.5 rounded-full transition-all duration-100 ${
-                isRecording ? "bg-primary/80" : "bg-sepia/50"
-              } ${BAR_HEIGHT_CLASSES[isRecording ? lvl : 0]}`}
-            />
-          ))}
+          <span className="shrink-0 text-xs font-medium tabular-nums text-foreground/85">
+            {formatVoiceDuration(recorder.elapsedMs)}
+          </span>
+
+          {isSaving && recorder.autoTranscribe && (
+            <span className="truncate text-xs tabular-nums text-muted-foreground">
+              {progress && progress.total > 1
+                ? `Transcribing ${progress.done}/${progress.total}...`
+                : "Transcribing..."}
+            </span>
+          )}
         </div>
 
-        <span className="text-xs font-medium tabular-nums text-foreground/85">
-          {formatVoiceDuration(recorder.elapsedMs)}
-        </span>
-      </div>
-
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          disabled={isSaving}
-          aria-pressed={recorder.autoTranscribe}
-          onClick={recorder.toggleAutoTranscribe}
-          aria-label={
-            recorder.autoTranscribe
-              ? "Auto-transcribe on (click to disable)"
-              : "Auto-transcribe off — audio only (click to enable)"
-          }
-          title={
-            recorder.autoTranscribe
-              ? "Auto-transcribe: On (click to turn off)"
-              : "Auto-transcribe: Off — audio is never sent to any AI or API"
-          }
-          className={`flex h-7 items-center justify-center gap-1 rounded-full border px-2 text-xs font-medium transition disabled:opacity-50 ${
-            recorder.autoTranscribe
-              ? "border-primary/35 bg-secondary text-primary hover:bg-secondary/80"
-              : "border-border bg-card text-muted-foreground hover:bg-secondary hover:text-foreground"
-          }`}
-        >
-          {recorder.autoTranscribe ? (
-            <Captions className="size-3.5 shrink-0" />
-          ) : (
-            <CaptionsOff className="size-3.5 shrink-0" />
-          )}
-          <span className="hidden lg:inline">
-            {recorder.autoTranscribe ? "Transcribe: On" : "Transcribe: Off"}
-          </span>
-        </button>
-
-        {isRecording && (
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
-            onClick={recorder.pause}
-            aria-label="Pause recording"
-            title="Pause"
-            className="flex size-7 items-center justify-center rounded-full border border-border bg-card text-foreground/85 transition hover:bg-secondary hover:text-primary"
+            disabled={isSaving}
+            aria-pressed={recorder.autoTranscribe}
+            onClick={recorder.toggleAutoTranscribe}
+            aria-label={
+              recorder.autoTranscribe
+                ? "Auto-transcribe on (click to disable)"
+                : "Auto-transcribe off — audio only (click to enable)"
+            }
+            title={
+              recorder.autoTranscribe
+                ? "Auto-transcribe: On (live words + full transcript on save)"
+                : "Auto-transcribe: Off — audio is never sent to any AI or API"
+            }
+            className={`flex h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border px-2 text-xs font-medium transition disabled:opacity-50 ${
+              recorder.autoTranscribe
+                ? "border-primary/35 bg-secondary text-primary hover:bg-secondary/80"
+                : "border-border bg-card text-muted-foreground hover:bg-secondary hover:text-foreground"
+            }`}
           >
-            <Pause className="size-3.5" />
+            {recorder.autoTranscribe ? (
+              <Captions className="size-3.5 shrink-0" />
+            ) : (
+              <CaptionsOff className="size-3.5 shrink-0" />
+            )}
+            <span className="hidden lg:inline">
+              {recorder.autoTranscribe ? "Transcribe: On" : "Transcribe: Off"}
+            </span>
           </button>
-        )}
 
-        {isPaused && (
-          <>
+          {isRecording && (
             <button
               type="button"
-              onClick={recorder.resume}
-              aria-label="Resume recording"
-              title="Resume"
-              className="flex size-7 items-center justify-center rounded-full border border-border bg-card text-sepia transition hover:bg-secondary hover:text-primary"
+              onClick={recorder.pause}
+              aria-label="Pause recording"
+              title="Pause"
+              className="flex size-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-foreground/85 transition hover:bg-secondary hover:text-primary"
             >
-              <Mic className="size-3.5" />
+              <Pause className="size-3.5" />
             </button>
-            <button
-              type="button"
-              disabled={recorder.previewLoading}
-              onClick={recorder.togglePreview}
-              aria-label={recorder.previewPlaying ? "Pause preview" : "Play preview"}
-              title={recorder.previewPlaying ? "Pause" : "Play"}
-              className="flex size-7 items-center justify-center rounded-full border border-border bg-card text-foreground/85 transition hover:bg-secondary hover:text-primary disabled:opacity-50"
-            >
-              {recorder.previewLoading ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : recorder.previewPlaying ? (
-                <Pause className="size-3.5" />
-              ) : (
-                <Play className="size-3.5 translate-x-0.5" />
-              )}
-            </button>
-          </>
-        )}
-
-        <button
-          type="button"
-          disabled={isSaving}
-          onClick={() => void recorder.finishAndSave()}
-          aria-label="Save voice note"
-          title="Save"
-          className="flex size-7 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-2xs transition hover:opacity-95 active:scale-95 disabled:opacity-50"
-        >
-          {isSaving ? (
-            <Loader2 className="size-3.5 animate-spin" />
-          ) : (
-            <Check className="size-3.5" />
           )}
-        </button>
 
-        <button
-          type="button"
-          disabled={isSaving}
-          onClick={() => void recorder.discard()}
-          aria-label="Discard recording"
-          title="Discard"
-          className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition hover:bg-secondary hover:text-destructive disabled:opacity-50"
-        >
-          <Trash2 className="size-3.5" />
-        </button>
+          {isPaused && (
+            <>
+              <button
+                type="button"
+                onClick={recorder.resume}
+                aria-label="Resume recording"
+                title="Resume"
+                className="flex size-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-sepia transition hover:bg-secondary hover:text-primary"
+              >
+                <Mic className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={recorder.previewLoading}
+                onClick={recorder.togglePreview}
+                aria-label={recorder.previewPlaying ? "Pause preview" : "Play preview"}
+                title={recorder.previewPlaying ? "Pause" : "Play"}
+                className="flex size-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-foreground/85 transition hover:bg-secondary hover:text-primary disabled:opacity-50"
+              >
+                {recorder.previewLoading ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : recorder.previewPlaying ? (
+                  <Pause className="size-3.5" />
+                ) : (
+                  <Play className="size-3.5 translate-x-0.5" />
+                )}
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            disabled={isSaving}
+            onClick={() => void recorder.finishAndSave()}
+            aria-label="Save voice note"
+            title="Save"
+            className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-2xs transition hover:opacity-95 active:scale-95 disabled:opacity-50"
+          >
+            {isSaving ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Check className="size-3.5" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={isSaving}
+            onClick={() => void recorder.discard()}
+            aria-label="Discard recording"
+            title="Discard"
+            className="flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition hover:bg-secondary hover:text-destructive disabled:opacity-50"
+          >
+            <Trash2 className="size-3.5" />
+          </button>
+        </div>
       </div>
     </div>
   );

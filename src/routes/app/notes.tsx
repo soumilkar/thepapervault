@@ -39,7 +39,11 @@ import {
 } from "@/lib/crypto";
 import { folderOptions, folderWithDescendants, type FolderRow } from "@/lib/folders";
 import { transcribeHandwritingFile } from "@/lib/handwriting-ocr";
-import { mergeTranscribedText } from "@/lib/voice-transcription-utils";
+import { transcribeVoiceAudioBlob } from "@/lib/voice-transcription";
+import {
+  mergeTranscribedText,
+  replaceLiveTranscriptSegment,
+} from "@/lib/voice-transcription-utils";
 import { VoiceNoteList } from "@/components/VoiceNotePlayer";
 import {
   useVoiceNoteRecorder,
@@ -48,6 +52,7 @@ import {
 } from "@/components/VoiceNoteRecorder";
 import {
   deleteUploadedVoiceNotes,
+  loadDecryptedVoiceNoteBlob,
   normalizeVoiceNotes,
   readEncryptedVoiceDraft,
   type VoiceNoteAttachment,
@@ -1025,30 +1030,109 @@ function NotesPage() {
   );
 
   const voiceDraftScope = activeNote ? `notes:${activeNote.id}` : "notes:new";
+  const liveVoiceTextRef = useRef("");
+
+  useEffect(() => {
+    liveVoiceTextRef.current = "";
+  }, [voiceDraftScope]);
+
   const voiceRecorder = useVoiceNoteRecorder({
     userId: user.id,
     draftScope: voiceDraftScope,
     vaultKey: key,
     enabled: !!key,
-    onUploaded: (attachment, transcript) => {
+    onLiveTranscript: (liveText) => {
+      const prevLive = liveVoiceTextRef.current;
+      liveVoiceTextRef.current = liveText;
+      if (activeNote) {
+        if (liveText && !sheetEditing) {
+          setSheetEditing(true);
+        }
+        setSContent((prev) => replaceLiveTranscriptSegment(prev, prevLive, liveText));
+      } else {
+        setDraft((c) => ({
+          ...c,
+          content: replaceLiveTranscriptSegment(c.content, prevLive, liveText),
+        }));
+      }
+    },
+    onUploaded: (attachment, transcript, replacedLiveTranscript) => {
+      const prevLive = replacedLiveTranscript || liveVoiceTextRef.current;
+      liveVoiceTextRef.current = "";
       if (activeNote) {
         setSVoiceNotes((prev) =>
           prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
         );
-        if (transcript) {
-          setSContent((prev) => mergeTranscribedText(prev, transcript));
+        if (transcript || prevLive) {
+          setSContent((prev) => replaceLiveTranscriptSegment(prev, prevLive, transcript));
         }
         setSheetEditing(true);
       } else {
         setDraftVoiceNotes((prev) =>
           prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
         );
-        if (transcript) {
-          setDraft((c) => ({ ...c, content: mergeTranscribedText(c.content, transcript) }));
+        if (transcript || prevLive) {
+          setDraft((c) => ({
+            ...c,
+            content: replaceLiveTranscriptSegment(c.content, prevLive, transcript),
+          }));
         }
       }
     },
   });
+
+  const handleTranscribeVoiceNote = useCallback(
+    async (attachment: VoiceNoteAttachment, onProgress: (done: number, total: number) => void) => {
+      if (!key) {
+        toast.error("Unlock your vault to transcribe this voice note");
+        return;
+      }
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        toast.error("Voice transcription requires an internet connection.");
+        return;
+      }
+      try {
+        const audioBlob = await loadDecryptedVoiceNoteBlob(attachment, key);
+        if (!audioBlob) {
+          toast.error("Could not load voice note for transcription.");
+          return;
+        }
+        const transcript = await transcribeVoiceAudioBlob(audioBlob, { onProgress });
+        if (!transcript) {
+          toast.error("No speech detected in this voice recording.");
+          return;
+        }
+
+        if (activeNote && !sheetEditing && !isCreatingNew) {
+          const nextContent = mergeTranscribedText(activeNote.content, transcript);
+          setSContent(nextContent);
+          update.mutate({
+            note: activeNote,
+            title: activeNote.title,
+            content: nextContent,
+            tags: activeNote.tags,
+            folder_id: activeNote.folder_id,
+            voiceNotes: activeNote.voice_notes,
+            newImage: null,
+            optimisticImagePath: null,
+          });
+          toast.success("Voice note transcribed and added to note");
+        } else if (activeNote) {
+          setSContent((prev) => mergeTranscribedText(prev, transcript));
+          toast.success("Voice note transcribed");
+        } else {
+          setDraft((c) => ({
+            ...c,
+            content: mergeTranscribedText(c.content, transcript),
+          }));
+          toast.success("Voice note transcribed");
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to transcribe voice note.");
+      }
+    },
+    [activeNote, isCreatingNew, key, setDraft, sheetEditing, update],
+  );
 
   const handleRemoveVoiceNote = useCallback(
     (voiceId: string) => {
@@ -1731,7 +1815,11 @@ function NotesPage() {
                 <p className="italic text-muted-foreground/60">(No content)</p>
               ) : null}
 
-              <VoiceNoteList voiceNotes={activeNote.voice_notes} cryptoKey={key} />
+              <VoiceNoteList
+                voiceNotes={activeNote.voice_notes}
+                cryptoKey={key}
+                onTranscribe={handleTranscribeVoiceNote}
+              />
             </div>
 
             {activeNote.image_url && (
@@ -1765,18 +1853,21 @@ function NotesPage() {
             e.preventDefault();
             let pendingAttachment: VoiceNoteAttachment | null = null;
             let pendingTranscript = "";
+            let pendingReplacedLive = "";
             if (voiceRecorder.hasDraft) {
               const savedVoice = await voiceRecorder.finishAndSave();
               pendingAttachment = savedVoice?.attachment ?? null;
               pendingTranscript = savedVoice?.transcript ?? "";
+              pendingReplacedLive = savedVoice?.replacedLiveTranscript ?? "";
             }
             if (activeNote) {
               const nextVoiceNotes = pendingAttachment
                 ? [...sVoiceNotes.filter((v) => v.id !== pendingAttachment.id), pendingAttachment]
                 : sVoiceNotes;
-              const nextContent = pendingTranscript
-                ? mergeTranscribedText(sContent, pendingTranscript)
-                : sContent;
+              const nextContent =
+                pendingTranscript || pendingReplacedLive
+                  ? replaceLiveTranscriptSegment(sContent, pendingReplacedLive, pendingTranscript)
+                  : sContent;
               update.mutate({
                 note: activeNote,
                 title: sTitle,
@@ -1794,9 +1885,10 @@ function NotesPage() {
                     pendingAttachment,
                   ]
                 : draftVoiceNotes;
-              const nextContent = pendingTranscript
-                ? mergeTranscribedText(content, pendingTranscript)
-                : content;
+              const nextContent =
+                pendingTranscript || pendingReplacedLive
+                  ? replaceLiveTranscriptSegment(content, pendingReplacedLive, pendingTranscript)
+                  : content;
               if (nextContent.trim() || title.trim() || image || nextVoiceNotes.length > 0) {
                 create.mutate({
                   id: crypto.randomUUID(),
@@ -1897,6 +1989,7 @@ function NotesPage() {
                   voiceNotes={activeNote ? sVoiceNotes : draftVoiceNotes}
                   cryptoKey={key}
                   onRemove={handleRemoveVoiceNote}
+                  onTranscribe={handleTranscribeVoiceNote}
                 />
 
                 {/* Attached image preview for new note or updated note */}

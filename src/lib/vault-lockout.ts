@@ -425,6 +425,9 @@ export function formatAuthErrorMessage(err: unknown, fallback = "Something went 
   ) {
     return "Unable to reach the authentication server. Your Supabase project may be paused or offline — please restore it in your Supabase dashboard.";
   }
+  if (lower.includes("legacy api") && lower.includes("disabled")) {
+    return "Legacy Supabase API keys are disabled on this project. Please update VITE_SUPABASE_PUBLISHABLE_KEY, SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SECRET_KEY in your hosting environment variables to the new sb_publishable_ / sb_secret_ keys, remove any old *_ANON_KEY / *_SERVICE_ROLE_KEY entries, and redeploy without build cache.";
+  }
   return raw || fallback;
 }
 

@@ -7,9 +7,22 @@
 //
 // Real user session JWTs (`Authorization: Bearer eyJ...`) are always preserved untouched.
 
+export function isPublishableSupabaseKey(token: string): boolean {
+  return cleanSupabaseEnvValue(token).startsWith("sb_publishable_");
+}
+
+export function isSecretSupabaseKey(token: string): boolean {
+  return cleanSupabaseEnvValue(token).startsWith("sb_secret_");
+}
+
 export function isOpaqueSupabaseApiKey(token: string): boolean {
-  const trimmed = token.trim();
+  const trimmed = cleanSupabaseEnvValue(token);
   return trimmed.startsWith("sb_publishable_") || trimmed.startsWith("sb_secret_");
+}
+
+export function isLegacySupabaseJwtKey(token: string): boolean {
+  const trimmed = cleanSupabaseEnvValue(token);
+  return trimmed.startsWith("eyJ") && trimmed.split(".").length === 3;
 }
 
 export function cleanSupabaseEnvValue(raw: string | undefined | null): string {
@@ -18,6 +31,51 @@ export function cleanSupabaseEnvValue(raw: string | undefined | null): string {
     .trim()
     .replace(/^["']+|["']+$/g, "")
     .trim();
+}
+
+/**
+ * Picks the best publishable/anon Supabase API key from candidate env values.
+ * Always prefers a modern `sb_publishable_...` key over any legacy JWT `anon` key so
+ * leftover legacy env vars (e.g. SUPABASE_ANON_KEY / VITE_SUPABASE_ANON_KEY on Vercel)
+ * never cause "Legacy API keys are disabled" errors. Never returns a `sb_secret_` key.
+ */
+export function pickPreferredSupabasePublicKey(
+  candidates: readonly (string | undefined | null)[],
+): string {
+  const cleaned = candidates
+    .map((c) => cleanSupabaseEnvValue(c))
+    .filter((c) => Boolean(c) && !c.startsWith("sb_secret_"));
+  const publishable = cleaned.find((c) => c.startsWith("sb_publishable_"));
+  if (publishable) return publishable;
+  return cleaned[0] ?? "";
+}
+
+/**
+ * Picks the best server-side secret Supabase API key from candidate env values.
+ * Always prefers a modern `sb_secret_...` key over a legacy JWT `service_role` key.
+ */
+export function pickPreferredSupabaseSecretKey(
+  candidates: readonly (string | undefined | null)[],
+): string {
+  const cleaned = candidates.map((c) => cleanSupabaseEnvValue(c)).filter(Boolean);
+  const secret = cleaned.find((c) => c.startsWith("sb_secret_"));
+  if (secret) return secret;
+  return cleaned[0] ?? "";
+}
+
+/**
+ * Picks the best server-side Supabase API key when either publishable or secret works.
+ * Priority: `sb_publishable_` > `sb_secret_` > legacy fallback.
+ */
+export function pickPreferredSupabaseServerKey(
+  candidates: readonly (string | undefined | null)[],
+): string {
+  const cleaned = candidates.map((c) => cleanSupabaseEnvValue(c)).filter(Boolean);
+  const publishable = cleaned.find((c) => c.startsWith("sb_publishable_"));
+  if (publishable) return publishable;
+  const secret = cleaned.find((c) => c.startsWith("sb_secret_"));
+  if (secret) return secret;
+  return cleaned[0] ?? "";
 }
 
 export function stripOpaqueApiKeyBearerFromHeaders(headers: Headers): Headers {

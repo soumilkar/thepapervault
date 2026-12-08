@@ -31,29 +31,53 @@ function suppressUseClientDirectiveWarnings(): Plugin {
           .trim()
       : "";
 
+  const pickPublicSupabaseKey = (...candidates: (string | undefined)[]) => {
+    const cleaned = candidates
+      .map((v) => cleanEnv(v))
+      .filter((v) => Boolean(v) && !v.startsWith("sb_secret_"));
+    return cleaned.find((v) => v.startsWith("sb_publishable_")) || cleaned[0] || "";
+  };
+
+  const pickSecretSupabaseKey = (...candidates: (string | undefined)[]) => {
+    const cleaned = candidates.map((v) => cleanEnv(v)).filter(Boolean);
+    return cleaned.find((v) => v.startsWith("sb_secret_")) || cleaned[0] || "";
+  };
+
   return {
     name: "suppress-use-client-directives",
     config(_, { mode }) {
       const env = { ...loadEnv(mode, process.cwd(), ""), ...process.env };
-      resolvedSupabaseUrl = cleanEnv(env.VITE_SUPABASE_URL || env.SUPABASE_URL);
-      resolvedSupabasePublishableKey = cleanEnv(
-        env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-          env.SUPABASE_PUBLISHABLE_KEY ||
-          env.VITE_SUPABASE_ANON_KEY ||
-          env.SUPABASE_ANON_KEY,
+      resolvedSupabaseUrl = cleanEnv(
+        env.VITE_SUPABASE_URL || env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL,
       );
-      resolvedSupabaseAnonKey = cleanEnv(
-        env.VITE_SUPABASE_ANON_KEY ||
-          env.SUPABASE_ANON_KEY ||
-          env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-          env.SUPABASE_PUBLISHABLE_KEY,
+      resolvedSupabasePublishableKey = pickPublicSupabaseKey(
+        env.VITE_SUPABASE_PUBLISHABLE_KEY,
+        env.SUPABASE_PUBLISHABLE_KEY,
+        env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
+        env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY,
+        env.VITE_SUPABASE_ANON_KEY,
+        env.SUPABASE_ANON_KEY,
+        env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
       );
-      resolvedSupabaseSecretKey = cleanEnv(
-        env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SECRET_KEY,
+      // When a modern sb_publishable_ key is available, also map the legacy anon aliases
+      // to it so leftover legacy JWT env vars on Vercel can never leak into client/server bundles.
+      resolvedSupabaseAnonKey = resolvedSupabasePublishableKey.startsWith("sb_publishable_")
+        ? resolvedSupabasePublishableKey
+        : pickPublicSupabaseKey(
+            env.VITE_SUPABASE_ANON_KEY,
+            env.SUPABASE_ANON_KEY,
+            env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+            resolvedSupabasePublishableKey,
+          );
+      resolvedSupabaseSecretKey = pickSecretSupabaseKey(
+        env.SUPABASE_SECRET_KEY,
+        process.env.SUPABASE_SECRET_KEY,
+        env.SUPABASE_SERVICE_ROLE_KEY,
+        process.env.SUPABASE_SERVICE_ROLE_KEY,
       );
-      resolvedSupabaseServiceRoleKey = cleanEnv(
-        env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY,
-      );
+      resolvedSupabaseServiceRoleKey = resolvedSupabaseSecretKey.startsWith("sb_secret_")
+        ? resolvedSupabaseSecretKey
+        : cleanEnv(env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY);
       resolvedGroqKey = cleanEnv(env.GROQ_API_KEY || env.VITE_GROQ_API_KEY);
       resolvedB2Bucket = cleanEnv(
         env.B2_BUCKET_NAME ||

@@ -522,9 +522,12 @@ async function fetchServerPublicKey(
   }
 }
 
-export function prewarmCompanionTransportKey(endpointUrl = "/api/companion-stream"): void {
-  if (typeof navigator !== "undefined" && !navigator.onLine) return;
-  void fetchServerPublicKey(false, endpointUrl).catch(() => {});
+export function prewarmCompanionTransportKey(endpointUrl = "/api/companion-stream"): Promise<void> {
+  if (typeof navigator !== "undefined" && !navigator.onLine) return Promise.resolve();
+  return fetchServerPublicKey(false, endpointUrl).then(
+    () => undefined,
+    () => undefined,
+  );
 }
 
 function computeTranscriptHashHex(pqCtBytes: Uint8Array, epkBytes: Uint8Array): string {
@@ -666,6 +669,7 @@ export async function postEncryptedCompanionRequest(
   url: string,
   accessToken: string,
   payload: unknown,
+  signal?: AbortSignal,
 ): Promise<{
   response: Response;
   transportKey: CryptoKey;
@@ -679,6 +683,7 @@ export async function postEncryptedCompanionRequest(
       Authorization: `Bearer ${accessToken}`,
     },
     body: JSON.stringify(attempt.envelope),
+    signal,
   });
 
   // If the server rotated its ephemeral PQ+ECDH keypair, refresh once from the target endpoint and retry transparently
@@ -691,6 +696,7 @@ export async function postEncryptedCompanionRequest(
         Authorization: `Bearer ${accessToken}`,
       },
       body: JSON.stringify(attempt.envelope),
+      signal,
     });
   }
 

@@ -9,7 +9,7 @@ import {
 } from "@/lib/companion-transport";
 import { getGroqSttModels, markGroqModelUnavailable } from "@/lib/groq-models";
 import { authenticateApiRequest, type AuthGuardResult } from "@/lib/session-security";
-import { cleanSupabaseEnvValue } from "@/lib/supabase-fetch";
+import { cleanSupabaseEnvValue, pickPreferredSupabasePublicKey } from "@/lib/supabase-fetch";
 import {
   ALLOWED_TRANSCRIBE_AUDIO_MIMES,
   MAX_TRANSCRIBE_AUDIO_BYTES,
@@ -29,6 +29,7 @@ const InputSchema = z.object({
     .string()
     .regex(/^[a-z]{2}$/i)
     .optional(),
+  prompt: z.string().max(240).optional(),
 });
 
 const EnvelopeSchema = z.object({
@@ -109,7 +110,7 @@ function checkAndRecordNonce(nonceKey: string): boolean {
 }
 
 const TRANSCRIBE_RATE_WINDOW_MS = 60_000;
-const TRANSCRIBE_RATE_MAX_REQUESTS = 25;
+const TRANSCRIBE_RATE_MAX_REQUESTS = 80;
 const transcribeRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function checkTranscribeRateLimit(userId: string): boolean {
@@ -132,28 +133,33 @@ async function authenticateTranscribeRequest(request: Request): Promise<AuthGuar
   const url = cleanSupabaseEnvValue(
     readRuntimeEnv("SUPABASE_URL", request) ||
       readRuntimeEnv("VITE_SUPABASE_URL", request) ||
+      readRuntimeEnv("NEXT_PUBLIC_SUPABASE_URL", request) ||
       (typeof process !== "undefined"
-        ? process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ""
+        ? process.env.SUPABASE_URL ||
+          process.env.VITE_SUPABASE_URL ||
+          process.env.NEXT_PUBLIC_SUPABASE_URL ||
+          ""
         : "") ||
       import.meta.env.VITE_SUPABASE_URL ||
       "",
   );
-  const anonKey = cleanSupabaseEnvValue(
-    readRuntimeEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
-      readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
-      readRuntimeEnv("SUPABASE_ANON_KEY", request) ||
-      readRuntimeEnv("VITE_SUPABASE_ANON_KEY", request) ||
-      (typeof process !== "undefined"
-        ? process.env.SUPABASE_PUBLISHABLE_KEY ||
-          process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-          process.env.SUPABASE_ANON_KEY ||
-          process.env.VITE_SUPABASE_ANON_KEY ||
-          ""
-        : "") ||
-      import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-      import.meta.env.VITE_SUPABASE_ANON_KEY ||
-      "",
-  );
+  const anonKey = pickPreferredSupabasePublicKey([
+    readRuntimeEnv("SUPABASE_PUBLISHABLE_KEY", request),
+    readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request),
+    readRuntimeEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", request),
+    readRuntimeEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY", request),
+    readRuntimeEnv("SUPABASE_ANON_KEY", request),
+    readRuntimeEnv("VITE_SUPABASE_ANON_KEY", request),
+    readRuntimeEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", request),
+    typeof process !== "undefined" ? process.env.SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.VITE_SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY : "",
+    typeof process !== "undefined" ? process.env.SUPABASE_ANON_KEY : "",
+    typeof process !== "undefined" ? process.env.VITE_SUPABASE_ANON_KEY : "",
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+    import.meta.env.VITE_SUPABASE_ANON_KEY,
+  ]);
 
   return authenticateApiRequest(request, { url, anonKey });
 }
@@ -179,6 +185,7 @@ async function transcribeWithGroqWhisper(
   requestSignal: AbortSignal,
   language?: string,
   modelOverride?: string,
+  prompt?: string,
 ): Promise<string> {
   const candidateModels = await getGroqSttModels(apiKey, modelOverride);
   const ext = extensionForAudioMime(mimeType);
@@ -186,7 +193,7 @@ async function transcribeWithGroqWhisper(
 
   for (const model of candidateModels) {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25_000);
+    const timeoutId = setTimeout(() => controller.abort(), 45_000);
     const onAbort = () => controller.abort();
     requestSignal.addEventListener("abort", onAbort, { once: true });
 
@@ -199,6 +206,9 @@ async function transcribeWithGroqWhisper(
       form.append("response_format", "verbose_json");
       if (language) {
         form.append("language", language.toLowerCase());
+      }
+      if (prompt && prompt.trim()) {
+        form.append("prompt", prompt.trim().slice(0, 240));
       }
 
       const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
@@ -387,6 +397,7 @@ export const Route = createFileRoute("/api/voice-transcribe")({
             request.signal,
             parsed.data.language,
             modelOverride,
+            parsed.data.prompt,
           );
 
           // Ephemerally zero decoded audio bytes in RAM immediately after transcription

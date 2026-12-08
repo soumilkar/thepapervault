@@ -44,7 +44,11 @@ import { AppSelect } from "@/components/AppSelect";
 import { useBrowserDraft } from "@/lib/browser-drafts";
 import { type DiaryMetricRow } from "@/lib/diary-metrics";
 import { transcribeHandwritingFile } from "@/lib/handwriting-ocr";
-import { mergeTranscribedText } from "@/lib/voice-transcription-utils";
+import { transcribeVoiceAudioBlob } from "@/lib/voice-transcription";
+import {
+  mergeTranscribedText,
+  replaceLiveTranscriptSegment,
+} from "@/lib/voice-transcription-utils";
 import { VoiceNoteList } from "@/components/VoiceNotePlayer";
 import {
   useVoiceNoteRecorder,
@@ -53,6 +57,7 @@ import {
 } from "@/components/VoiceNoteRecorder";
 import {
   deleteUploadedVoiceNotes,
+  loadDecryptedVoiceNoteBlob,
   normalizeVoiceNotes,
   type VoiceNoteAttachment,
 } from "@/lib/voice-notes";
@@ -801,23 +806,68 @@ function DiaryPage() {
     [update],
   );
 
+  const liveVoiceTextRef = useRef("");
+
   const voiceRecorder = useVoiceNoteRecorder({
     userId: user.id,
     draftScope: "diary:new",
     vaultKey: key,
     enabled: !!key && !isPublic,
-    onUploaded: (attachment, transcript) => {
+    onLiveTranscript: (liveText) => {
+      const prevLive = liveVoiceTextRef.current;
+      liveVoiceTextRef.current = liveText;
+      setDraft((current) => ({
+        ...current,
+        content: replaceLiveTranscriptSegment(current.content, prevLive, liveText),
+      }));
+    },
+    onUploaded: (attachment, transcript, replacedLiveTranscript) => {
+      const prevLive = replacedLiveTranscript || liveVoiceTextRef.current;
+      liveVoiceTextRef.current = "";
       setDraftVoiceNotes((prev) =>
         prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
       );
-      if (transcript) {
+      if (transcript || prevLive) {
         setDraft((current) => ({
           ...current,
-          content: mergeTranscribedText(current.content, transcript),
+          content: replaceLiveTranscriptSegment(current.content, prevLive, transcript),
         }));
       }
     },
   });
+
+  const handleTranscribeDraftVoiceNote = useCallback(
+    async (attachment: VoiceNoteAttachment, onProgress: (done: number, total: number) => void) => {
+      if (!key) {
+        toast.error("Unlock your vault to transcribe this voice note");
+        return;
+      }
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        toast.error("Voice transcription requires an internet connection.");
+        return;
+      }
+      try {
+        const audioBlob = await loadDecryptedVoiceNoteBlob(attachment, key);
+        if (!audioBlob) {
+          toast.error("Could not load voice note for transcription.");
+          return;
+        }
+        const transcript = await transcribeVoiceAudioBlob(audioBlob, { onProgress });
+        if (!transcript) {
+          toast.error("No speech detected in this voice recording.");
+          return;
+        }
+        setDraft((current) => ({
+          ...current,
+          content: mergeTranscribedText(current.content, transcript),
+        }));
+        toast.success("Voice note transcribed");
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to transcribe voice note.");
+      }
+    },
+    [key, setDraft],
+  );
 
   const handleRemoveDraftVoiceNote = useCallback(
     (voiceId: string) => {
@@ -917,10 +967,12 @@ function DiaryPage() {
           e.preventDefault();
           let pendingAttachment: VoiceNoteAttachment | null = null;
           let pendingTranscript = "";
+          let pendingReplacedLive = "";
           if (!isPublic && voiceRecorder.hasDraft) {
             const savedVoice = await voiceRecorder.finishAndSave();
             pendingAttachment = savedVoice?.attachment ?? null;
             pendingTranscript = savedVoice?.transcript ?? "";
+            pendingReplacedLive = savedVoice?.replacedLiveTranscript ?? "";
           }
           const nextVoiceNotes = isPublic
             ? []
@@ -928,8 +980,8 @@ function DiaryPage() {
               ? [...draftVoiceNotes.filter((v) => v.id !== pendingAttachment.id), pendingAttachment]
               : draftVoiceNotes;
           const nextContent =
-            !isPublic && pendingTranscript
-              ? mergeTranscribedText(content, pendingTranscript)
+            !isPublic && (pendingTranscript || pendingReplacedLive)
+              ? replaceLiveTranscriptSegment(content, pendingReplacedLive, pendingTranscript)
               : content;
           if (nextContent.trim() || (!isPublic && nextVoiceNotes.length > 0)) {
             const browserNow = getBrowserNow();
@@ -1037,6 +1089,7 @@ function DiaryPage() {
                   voiceNotes={draftVoiceNotes}
                   cryptoKey={key}
                   onRemove={handleRemoveDraftVoiceNote}
+                  onTranscribe={handleTranscribeDraftVoiceNote}
                 />
               )}
 
@@ -1333,20 +1386,81 @@ const DiaryCard = memo(function DiaryCard({
   const pv = useMemo(() => previewText(e.content, 220), [e.content]);
   const long = pv.truncated || !!e.image_path;
 
+  const cardLiveVoiceTextRef = useRef("");
+
+  useEffect(() => {
+    if (!editing) {
+      cardLiveVoiceTextRef.current = "";
+    }
+  }, [editing]);
+
   const cardVoiceRecorder = useVoiceNoteRecorder({
     userId,
     draftScope: `diary:${e.id}`,
     vaultKey: cryptoKey,
     enabled: editing && !e.is_public && !!cryptoKey,
-    onUploaded: (attachment, transcript) => {
+    onLiveTranscript: (liveText) => {
+      const prevLive = cardLiveVoiceTextRef.current;
+      cardLiveVoiceTextRef.current = liveText;
+      setEContent((prev) => replaceLiveTranscriptSegment(prev, prevLive, liveText));
+    },
+    onUploaded: (attachment, transcript, replacedLiveTranscript) => {
+      const prevLive = replacedLiveTranscript || cardLiveVoiceTextRef.current;
+      cardLiveVoiceTextRef.current = "";
       setEVoiceNotes((prev) =>
         prev.some((v) => v.id === attachment.id) ? prev : [...prev, attachment],
       );
-      if (transcript) {
-        setEContent((prev) => mergeTranscribedText(prev, transcript));
+      if (transcript || prevLive) {
+        setEContent((prev) => replaceLiveTranscriptSegment(prev, prevLive, transcript));
       }
     },
   });
+
+  const handleCardTranscribeVoiceNote = useCallback(
+    async (attachment: VoiceNoteAttachment, onProgress: (done: number, total: number) => void) => {
+      if (!cryptoKey) {
+        toast.error("Unlock your vault to transcribe this voice note");
+        return;
+      }
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        toast.error("Voice transcription requires an internet connection.");
+        return;
+      }
+      try {
+        const audioBlob = await loadDecryptedVoiceNoteBlob(attachment, cryptoKey);
+        if (!audioBlob) {
+          toast.error("Could not load voice note for transcription.");
+          return;
+        }
+        const transcript = await transcribeVoiceAudioBlob(audioBlob, { onProgress });
+        if (!transcript) {
+          toast.error("No speech detected in this voice recording.");
+          return;
+        }
+        if (editing) {
+          setEContent((prev) => mergeTranscribedText(prev, transcript));
+          toast.success("Voice note transcribed");
+        } else {
+          const nextContent = mergeTranscribedText(e.content, transcript);
+          setEContent(nextContent);
+          onSave(e.id, !e.is_public, {
+            title: e.title,
+            content: nextContent,
+            mood: e.mood,
+            folder_id: e.folder_id,
+            music: e.music,
+            voice_notes: e.voice_notes,
+            removedVoiceNotes: [],
+          });
+          setOpen(true);
+          toast.success("Voice note transcribed and added to entry");
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to transcribe voice note.");
+      }
+    },
+    [cryptoKey, e, editing, onSave],
+  );
 
   const handleCardRemoveVoiceNote = useCallback(
     (voiceId: string) => {
@@ -1481,6 +1595,7 @@ const DiaryCard = memo(function DiaryCard({
                   voiceNotes={eVoiceNotes}
                   cryptoKey={cryptoKey}
                   onRemove={handleCardRemoveVoiceNote}
+                  onTranscribe={handleCardTranscribeVoiceNote}
                 />
               )}
               <MusicSearch selected={eMusic} onChange={setEMusic} />
@@ -1518,10 +1633,12 @@ const DiaryCard = memo(function DiaryCard({
                     onClick={async () => {
                       let pendingAttachment: VoiceNoteAttachment | null = null;
                       let pendingTranscript = "";
+                      let pendingReplacedLive = "";
                       if (!e.is_public && cardVoiceRecorder.hasDraft) {
                         const savedVoice = await cardVoiceRecorder.finishAndSave();
                         pendingAttachment = savedVoice?.attachment ?? null;
                         pendingTranscript = savedVoice?.transcript ?? "";
+                        pendingReplacedLive = savedVoice?.replacedLiveTranscript ?? "";
                       }
                       const nextVoiceNotes = e.is_public
                         ? []
@@ -1532,8 +1649,12 @@ const DiaryCard = memo(function DiaryCard({
                             ]
                           : eVoiceNotes;
                       const nextContent =
-                        !e.is_public && pendingTranscript
-                          ? mergeTranscribedText(eContent, pendingTranscript)
+                        !e.is_public && (pendingTranscript || pendingReplacedLive)
+                          ? replaceLiveTranscriptSegment(
+                              eContent,
+                              pendingReplacedLive,
+                              pendingTranscript,
+                            )
                           : eContent;
                       const removed = pendingRemovedVoiceNotesRef.current;
                       pendingRemovedVoiceNotesRef.current = [];
@@ -1619,6 +1740,7 @@ const DiaryCard = memo(function DiaryCard({
         <VoiceNoteList
           voiceNotes={e.voice_notes}
           cryptoKey={cryptoKey}
+          onTranscribe={handleCardTranscribeVoiceNote}
           className="mt-3 space-y-2"
         />
       )}

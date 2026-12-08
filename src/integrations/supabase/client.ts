@@ -14,7 +14,11 @@ import {
   registerAuthTokenGetter,
   triggerAutoSync,
 } from "@/lib/offline-supabase";
-import { cleanSupabaseEnvValue, createSupabaseOpaqueKeySafeFetch } from "@/lib/supabase-fetch";
+import {
+  cleanSupabaseEnvValue,
+  createSupabaseOpaqueKeySafeFetch,
+  pickPreferredSupabasePublicKey,
+} from "@/lib/supabase-fetch";
 
 const MISSING_ENV_MESSAGE =
   "Supabase is not configured yet. Please add VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY (or VITE_SUPABASE_ANON_KEY) in your environment secrets.";
@@ -288,15 +292,22 @@ function createUnconfiguredSupabaseClient(): SupabaseClient<Database> {
 function createSupabaseClient(): SupabaseClient<Database> {
   const SUPABASE_URL = cleanSupabaseEnvValue(
     import.meta.env.VITE_SUPABASE_URL ||
-      (typeof process !== "undefined" ? process.env.SUPABASE_URL : ""),
-  );
-  const SUPABASE_KEY = cleanSupabaseEnvValue(
-    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-      import.meta.env.VITE_SUPABASE_ANON_KEY ||
       (typeof process !== "undefined"
-        ? process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY
+        ? process.env.SUPABASE_URL ||
+          process.env.VITE_SUPABASE_URL ||
+          process.env.NEXT_PUBLIC_SUPABASE_URL
         : ""),
   );
+  const SUPABASE_KEY = pickPreferredSupabasePublicKey([
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+    import.meta.env.VITE_SUPABASE_ANON_KEY,
+    typeof process !== "undefined" ? process.env.SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.VITE_SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY : "",
+    typeof process !== "undefined" ? process.env.SUPABASE_ANON_KEY : "",
+    typeof process !== "undefined" ? process.env.VITE_SUPABASE_ANON_KEY : "",
+  ]);
 
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     return createUnconfiguredSupabaseClient();

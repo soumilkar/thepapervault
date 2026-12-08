@@ -45,46 +45,56 @@ import {
   type VerifiedSessionContext,
 } from "@/lib/session-security";
 
-import { cleanSupabaseEnvValue, createSupabaseOpaqueKeySafeFetch } from "@/lib/supabase-fetch";
+import {
+  cleanSupabaseEnvValue,
+  createSupabaseOpaqueKeySafeFetch,
+  pickPreferredSupabaseSecretKey,
+  pickPreferredSupabaseServerKey,
+} from "@/lib/supabase-fetch";
 
 function getSupabaseUrl(request: Request): string {
   return cleanSupabaseEnvValue(
     readServerEnv("SUPABASE_URL", request) ||
       readServerEnv("VITE_SUPABASE_URL", request) ||
+      readServerEnv("NEXT_PUBLIC_SUPABASE_URL", request) ||
       (typeof process !== "undefined"
-        ? process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ""
+        ? process.env.SUPABASE_URL ||
+          process.env.VITE_SUPABASE_URL ||
+          process.env.NEXT_PUBLIC_SUPABASE_URL ||
+          ""
         : ""),
   );
 }
 
 function getSupabaseSecretKey(request: Request): string {
-  return cleanSupabaseEnvValue(
-    readServerEnv("SUPABASE_SECRET_KEY", request) ||
-      readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
-      (typeof process !== "undefined"
-        ? process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || ""
-        : ""),
-  );
+  return pickPreferredSupabaseSecretKey([
+    readServerEnv("SUPABASE_SECRET_KEY", request),
+    readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request),
+    typeof process !== "undefined" ? process.env.SUPABASE_SECRET_KEY : "",
+    typeof process !== "undefined" ? process.env.SUPABASE_SERVICE_ROLE_KEY : "",
+  ]);
 }
 
 function getSupabaseAnonOrServiceKey(request: Request): string {
-  return cleanSupabaseEnvValue(
-    readServerEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
-      readServerEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
-      readServerEnv("SUPABASE_ANON_KEY", request) ||
-      readServerEnv("VITE_SUPABASE_ANON_KEY", request) ||
-      readServerEnv("SUPABASE_SECRET_KEY", request) ||
-      readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request) ||
-      (typeof process !== "undefined"
-        ? process.env.SUPABASE_PUBLISHABLE_KEY ||
-          process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-          process.env.SUPABASE_ANON_KEY ||
-          process.env.VITE_SUPABASE_ANON_KEY ||
-          process.env.SUPABASE_SECRET_KEY ||
-          process.env.SUPABASE_SERVICE_ROLE_KEY ||
-          ""
-        : ""),
-  );
+  return pickPreferredSupabaseServerKey([
+    readServerEnv("SUPABASE_PUBLISHABLE_KEY", request),
+    readServerEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request),
+    readServerEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", request),
+    readServerEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY", request),
+    readServerEnv("SUPABASE_ANON_KEY", request),
+    readServerEnv("VITE_SUPABASE_ANON_KEY", request),
+    readServerEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", request),
+    readServerEnv("SUPABASE_SECRET_KEY", request),
+    readServerEnv("SUPABASE_SERVICE_ROLE_KEY", request),
+    typeof process !== "undefined" ? process.env.SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.VITE_SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY : "",
+    typeof process !== "undefined" ? process.env.SUPABASE_ANON_KEY : "",
+    typeof process !== "undefined" ? process.env.VITE_SUPABASE_ANON_KEY : "",
+    typeof process !== "undefined" ? process.env.SUPABASE_SECRET_KEY : "",
+    typeof process !== "undefined" ? process.env.SUPABASE_SERVICE_ROLE_KEY : "",
+  ]);
 }
 
 const opaqueKeySafeFetch = createSupabaseOpaqueKeySafeFetch();

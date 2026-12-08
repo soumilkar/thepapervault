@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { Loader2, Mic, Pause, Play, X } from "lucide-react";
+import { Captions, Loader2, Mic, Pause, Play, X } from "lucide-react";
 import { toast } from "sonner";
 import {
   formatVoiceDuration,
@@ -10,20 +10,32 @@ import {
 import { peekDecryptedMediaUrl } from "@/lib/offline-supabase";
 import { VAULT_LOCKED_EVENT } from "@/lib/vault";
 
+export type VoiceTranscribeHandler = (
+  voiceNote: VoiceNoteAttachment,
+  onProgress: (done: number, total: number) => void,
+) => Promise<void>;
+
 export const VoiceNotePlayer = memo(function VoiceNotePlayer({
   voiceNote,
   cryptoKey,
   onRemove,
+  onTranscribe,
 }: {
   voiceNote: VoiceNoteAttachment;
   cryptoKey: CryptoKey | null;
   onRemove?: () => void;
+  onTranscribe?: VoiceTranscribeHandler;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [src, setSrc] = useState<string | null>(() =>
     peekDecryptedMediaUrl(VOICE_MEDIA_BUCKET, voiceNote.path, voiceNote.iv),
   );
   const [loading, setLoading] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [transcribeProgress, setTranscribeProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [durationSec, setDurationSec] = useState(() =>
@@ -35,6 +47,8 @@ export const VoiceNotePlayer = memo(function VoiceNotePlayer({
     setSrc(cached);
     setPlaying(false);
     setCurrentTime(0);
+    setTranscribing(false);
+    setTranscribeProgress(null);
     setDurationSec(voiceNote.durationMs > 0 ? voiceNote.durationMs / 1000 : 0);
   }, [voiceNote.id, voiceNote.path, voiceNote.iv, voiceNote.durationMs]);
 
@@ -46,6 +60,8 @@ export const VoiceNotePlayer = memo(function VoiceNotePlayer({
       setSrc(null);
       setPlaying(false);
       setCurrentTime(0);
+      setTranscribing(false);
+      setTranscribeProgress(null);
     };
     if (!cryptoKey) {
       onLock();
@@ -134,6 +150,24 @@ export const VoiceNotePlayer = memo(function VoiceNotePlayer({
     }
   };
 
+  const handleTranscribeClick = async () => {
+    if (!onTranscribe || transcribing) return;
+    if (!cryptoKey) {
+      toast.error("Unlock your vault to transcribe this voice note");
+      return;
+    }
+    setTranscribing(true);
+    setTranscribeProgress(null);
+    try {
+      await onTranscribe(voiceNote, (done, total) => {
+        setTranscribeProgress({ done, total });
+      });
+    } finally {
+      setTranscribing(false);
+      setTranscribeProgress(null);
+    }
+  };
+
   const effectiveMax = durationSec > 0 ? durationSec : 1;
 
   return (
@@ -177,12 +211,36 @@ export const VoiceNotePlayer = memo(function VoiceNotePlayer({
           : formatVoiceDuration(durationSec * 1000)}
       </span>
 
+      {onTranscribe && cryptoKey && (
+        <button
+          type="button"
+          disabled={transcribing}
+          onClick={() => void handleTranscribeClick()}
+          aria-label="Transcribe voice note"
+          title="Transcribe or re-transcribe this voice recording"
+          className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border/80 bg-card/85 px-2 text-xs font-medium text-foreground/80 transition hover:bg-secondary hover:text-primary disabled:opacity-60"
+        >
+          {transcribing ? (
+            <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
+          ) : (
+            <Captions className="size-3.5 shrink-0 text-sepia" />
+          )}
+          <span className="hidden tabular-nums sm:inline">
+            {transcribing
+              ? transcribeProgress && transcribeProgress.total > 1
+                ? `${transcribeProgress.done}/${transcribeProgress.total}`
+                : "Transcribing..."
+              : "Transcribe"}
+          </span>
+        </button>
+      )}
+
       {onRemove && (
         <button
           type="button"
           onClick={onRemove}
           aria-label="Remove voice note"
-          className="rounded-md p-1 text-muted-foreground transition hover:bg-secondary hover:text-destructive"
+          className="shrink-0 rounded-md p-1 text-muted-foreground transition hover:bg-secondary hover:text-destructive"
         >
           <X className="size-3.5" />
         </button>
@@ -197,11 +255,13 @@ export function VoiceNoteList({
   voiceNotes,
   cryptoKey,
   onRemove,
+  onTranscribe,
   className = "space-y-2",
 }: {
   voiceNotes: VoiceNoteAttachment[];
   cryptoKey: CryptoKey | null;
   onRemove?: (id: string) => void;
+  onTranscribe?: VoiceTranscribeHandler;
   className?: string;
 }) {
   if (!voiceNotes || voiceNotes.length === 0) return null;
@@ -213,6 +273,7 @@ export function VoiceNoteList({
           voiceNote={vn}
           cryptoKey={cryptoKey}
           onRemove={onRemove ? () => onRemove(vn.id) : undefined}
+          onTranscribe={onTranscribe}
         />
       ))}
     </div>

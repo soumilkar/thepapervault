@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  computeAudioChunkWindows,
   extensionForAudioMime,
   extractAccurateTranscript,
   mergeTranscribedText,
   normalizeTranscribeAudioMime,
+  replaceLiveTranscriptSegment,
   sanitizeTranscribedText,
+  stitchTranscriptChunks,
 } from "./voice-transcription-utils";
 import { parseVoiceAutoTranscribeValue } from "./voice-transcription-pref";
 
@@ -64,6 +67,71 @@ describe("Voice Transcription Helpers", () => {
       "Morning reflection.\n\nAdded via microphone.",
     );
     assert.equal(mergeTranscribedText("Existing draft", "   "), "Existing draft");
+  });
+
+  it("splits long audio into overlapping windows safely sized for serverless limits", () => {
+    assert.deepEqual(computeAudioChunkWindows(0, 16_000, 45, 1.5), []);
+
+    // Short 20s clip => single window
+    assert.deepEqual(computeAudioChunkWindows(20 * 16_000, 16_000, 45, 1.5), [
+      { startSample: 0, endSample: 320_000 },
+    ]);
+
+    // 120s clip @ 16kHz with 45s chunks & 1.5s overlap => 3 overlapping windows covering end
+    const windows = computeAudioChunkWindows(120 * 16_000, 16_000, 45, 1.5);
+    assert.equal(windows.length, 3);
+    assert.equal(windows[0].startSample, 0);
+    assert.equal(windows[0].endSample, 45 * 16_000);
+    assert.equal(windows[1].startSample, 43.5 * 16_000);
+    assert.equal(windows[1].endSample, 88.5 * 16_000);
+    assert.equal(windows[2].startSample, 87 * 16_000);
+    assert.equal(windows[2].endSample, 120 * 16_000);
+  });
+
+  it("stitches overlapping chunk transcripts without duplicating boundary words", () => {
+    assert.equal(
+      stitchTranscriptChunks([
+        "Today I walked along the river and watched the",
+        "and watched the sun go down behind the hills.",
+      ]),
+      "Today I walked along the river and watched the sun go down behind the hills.",
+    );
+
+    // Case and punctuation differences at boundary still deduplicate cleanly
+    assert.equal(
+      stitchTranscriptChunks([
+        "We should meet tomorrow morning.",
+        "Tomorrow morning, let's bring the sketches.",
+      ]),
+      "We should meet tomorrow morning. let's bring the sketches.",
+    );
+
+    // Non-overlapping chunks and empty chunks join cleanly
+    assert.equal(
+      stitchTranscriptChunks(["First thought.", "   ", "Second thought."]),
+      "First thought. Second thought.",
+    );
+  });
+
+  it("replaces trailing live transcript segments cleanly without clobbering prior text", () => {
+    // Live word-by-word updates on empty draft
+    let body = replaceLiveTranscriptSegment("", "", "Hello");
+    assert.equal(body, "Hello");
+    body = replaceLiveTranscriptSegment(body, "Hello", "Hello world");
+    assert.equal(body, "Hello world");
+    // Final Whisper replacement adds punctuation without duplicating
+    body = replaceLiveTranscriptSegment(body, "Hello world", "Hello, world!");
+    assert.equal(body, "Hello, world!");
+
+    // Live updates appended to existing user note preserve earlier paragraphs
+    let withPrior = replaceLiveTranscriptSegment("Existing journal paragraph.", "", "I feel");
+    assert.equal(withPrior, "Existing journal paragraph.\n\nI feel");
+    withPrior = replaceLiveTranscriptSegment(withPrior, "I feel", "I feel calm today");
+    assert.equal(withPrior, "Existing journal paragraph.\n\nI feel calm today");
+
+    // Discarding or toggling Transcribe Off clears only the temporary live segment
+    const cleared = replaceLiveTranscriptSegment(withPrior, "I feel calm today", "");
+    assert.equal(cleared, "Existing journal paragraph.");
   });
 
   it("parses persisted auto-transcribe user opt-in and opt-out preference cleanly", () => {

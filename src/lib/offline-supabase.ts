@@ -6,7 +6,11 @@
 
 import { getBrowserNow } from "@/lib/browser-time";
 import { boundApiFetch } from "@/lib/session-binding";
-import { createSupabaseOpaqueKeySafeFetch, isOpaqueSupabaseApiKey } from "@/lib/supabase-fetch";
+import {
+  createSupabaseOpaqueKeySafeFetch,
+  isOpaqueSupabaseApiKey,
+  pickPreferredSupabasePublicKey,
+} from "@/lib/supabase-fetch";
 
 const DB_NAME = "papervault_offline_v1";
 const DB_VERSION = 1;
@@ -1294,10 +1298,10 @@ export async function flushOfflineSyncQueue(): Promise<void> {
             item.url.includes("/api/storage-proxy")
           ) {
             const sbBase = (import.meta.env.VITE_SUPABASE_URL || "").replace(/\/+$/, "");
-            const sbKey =
-              import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-              import.meta.env.VITE_SUPABASE_ANON_KEY ||
-              "";
+            const sbKey = pickPreferredSupabasePublicKey([
+              import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+              import.meta.env.VITE_SUPABASE_ANON_KEY,
+            ]);
             if (sbBase && sbKey) {
               try {
                 const proxyUrlObj = new URL(item.url, window.location.origin);

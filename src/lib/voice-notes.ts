@@ -259,7 +259,7 @@ export async function clearAllEncryptedVoiceDrafts(): Promise<void> {
   }
 }
 
-function resampleMono(audioBuffer: AudioBuffer, targetRate: number): Float32Array {
+export function resampleMono(audioBuffer: AudioBuffer, targetRate: number): Float32Array {
   const numChannels = audioBuffer.numberOfChannels;
   const srcLen = audioBuffer.length;
   const srcRate = audioBuffer.sampleRate;
@@ -289,7 +289,7 @@ function resampleMono(audioBuffer: AudioBuffer, targetRate: number): Float32Arra
   return out;
 }
 
-function encodeMonoWav16(chunks: Float32Array[], sampleRate: number): Blob {
+export function encodeMonoWav16(chunks: Float32Array[], sampleRate: number): Blob {
   let totalSamples = 0;
   for (const c of chunks) totalSamples += c.length;
 
@@ -444,12 +444,25 @@ export async function uploadEncryptedVoiceNote(
   };
 }
 
-export async function loadDecryptedVoiceNoteUrl(
+export async function loadDecryptedVoiceNoteBlob(
   attachment: VoiceNoteAttachment,
   vaultKey: CryptoKey,
-): Promise<string | null> {
-  const cached = peekDecryptedMediaUrl(VOICE_MEDIA_BUCKET, attachment.path, attachment.iv);
-  if (cached) return cached;
+): Promise<Blob | null> {
+  const safeMime = sanitizeAudioMime(attachment.mime);
+  const cachedUrl = peekDecryptedMediaUrl(VOICE_MEDIA_BUCKET, attachment.path, attachment.iv);
+  if (cachedUrl) {
+    try {
+      const res = await fetch(cachedUrl);
+      if (res.ok) {
+        const cachedBlob = await res.blob();
+        if (cachedBlob.size > 0) {
+          return cachedBlob.type ? cachedBlob : new Blob([cachedBlob], { type: safeMime });
+        }
+      }
+    } catch {
+      // Fall through to storage fetch + decrypt
+    }
+  }
 
   const { data: signed } = await supabase.storage
     .from(VOICE_MEDIA_BUCKET)
@@ -463,8 +476,28 @@ export async function loadDecryptedVoiceNoteUrl(
   if (!encBytes) return null;
 
   const plainBytes = await decryptBytes(vaultKey, encBytes, attachment.iv);
-  const safeMime = sanitizeAudioMime(attachment.mime);
-  const objectUrl = URL.createObjectURL(new Blob([plainBytes], { type: safeMime }));
+  const blob = new Blob([plainBytes], { type: safeMime });
+  if (!cachedUrl) {
+    const objectUrl = URL.createObjectURL(blob);
+    setDecryptedMediaUrl(VOICE_MEDIA_BUCKET, attachment.path, attachment.iv, objectUrl);
+  }
+  return blob;
+}
+
+export async function loadDecryptedVoiceNoteUrl(
+  attachment: VoiceNoteAttachment,
+  vaultKey: CryptoKey,
+): Promise<string | null> {
+  const cached = peekDecryptedMediaUrl(VOICE_MEDIA_BUCKET, attachment.path, attachment.iv);
+  if (cached) return cached;
+
+  const blob = await loadDecryptedVoiceNoteBlob(attachment, vaultKey);
+  if (!blob) return null;
+
+  const existing = peekDecryptedMediaUrl(VOICE_MEDIA_BUCKET, attachment.path, attachment.iv);
+  if (existing) return existing;
+
+  const objectUrl = URL.createObjectURL(blob);
   setDecryptedMediaUrl(VOICE_MEDIA_BUCKET, attachment.path, attachment.iv, objectUrl);
   return objectUrl;
 }

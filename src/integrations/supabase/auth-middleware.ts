@@ -2,21 +2,37 @@ import { createMiddleware } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
 import { createClient } from "@supabase/supabase-js";
 import type { Database } from "./types";
-import { cleanSupabaseEnvValue, createSupabaseOpaqueKeySafeFetch } from "@/lib/supabase-fetch";
+import {
+  cleanSupabaseEnvValue,
+  createSupabaseOpaqueKeySafeFetch,
+  pickPreferredSupabasePublicKey,
+} from "@/lib/supabase-fetch";
+import { readServerEnv } from "@/lib/b2-storage";
 
 export const requireSupabaseAuth = createMiddleware({ type: "function" }).server(
   async ({ next }) => {
-    const SUPABASE_URL = cleanSupabaseEnvValue(
-      process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL,
-    );
-    const SUPABASE_KEY = cleanSupabaseEnvValue(
-      process.env.SUPABASE_PUBLISHABLE_KEY ||
-        process.env.SUPABASE_ANON_KEY ||
-        process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-        process.env.VITE_SUPABASE_ANON_KEY,
-    );
-
     const request = getRequest();
+
+    const SUPABASE_URL = cleanSupabaseEnvValue(
+      readServerEnv("SUPABASE_URL", request) ||
+        readServerEnv("VITE_SUPABASE_URL", request) ||
+        readServerEnv("NEXT_PUBLIC_SUPABASE_URL", request) ||
+        process.env.SUPABASE_URL ||
+        process.env.VITE_SUPABASE_URL,
+    );
+    const SUPABASE_KEY = pickPreferredSupabasePublicKey([
+      readServerEnv("SUPABASE_PUBLISHABLE_KEY", request),
+      readServerEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request),
+      readServerEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", request),
+      readServerEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY", request),
+      readServerEnv("SUPABASE_ANON_KEY", request),
+      readServerEnv("VITE_SUPABASE_ANON_KEY", request),
+      readServerEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", request),
+      process.env.SUPABASE_PUBLISHABLE_KEY,
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+      process.env.SUPABASE_ANON_KEY,
+      process.env.VITE_SUPABASE_ANON_KEY,
+    ]);
 
     if (!request?.headers) {
       throw new Error("Unauthorized: No request headers available");

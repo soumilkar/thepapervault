@@ -4,7 +4,11 @@ import { describe, it } from "node:test";
 import {
   cleanSupabaseEnvValue,
   createSupabaseOpaqueKeySafeFetch,
+  isLegacySupabaseJwtKey,
   isOpaqueSupabaseApiKey,
+  pickPreferredSupabasePublicKey,
+  pickPreferredSupabaseSecretKey,
+  pickPreferredSupabaseServerKey,
   stripOpaqueApiKeyBearerFromHeaders,
 } from "@/lib/supabase-fetch";
 
@@ -14,6 +18,25 @@ describe("Supabase opaque API key safe fetch (sb_publishable_ / sb_secret_)", ()
     assert.equal(isOpaqueSupabaseApiKey("sb_secret_xyz789"), true);
     assert.equal(isOpaqueSupabaseApiKey("  sb_publishable_trimmed  "), true);
     assert.equal(isOpaqueSupabaseApiKey("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.a.b"), false);
+    assert.equal(isLegacySupabaseJwtKey("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.a.b"), true);
+    assert.equal(isLegacySupabaseJwtKey("sb_publishable_abc123"), false);
+  });
+
+  it("prefers modern sb_publishable_ and sb_secret_ keys over leftover legacy JWT env vars", () => {
+    const legacyAnon = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.legacyanon.sig";
+    const legacySrv = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.legacysrv.sig";
+    const pubKey = "sb_publishable_live_123";
+    const secKey = "sb_secret_live_456";
+
+    // Even if a legacy JWT appears earlier in candidate order, sb_publishable_ must win
+    assert.equal(pickPreferredSupabasePublicKey([legacyAnon, "", undefined, pubKey]), pubKey);
+    // Public key selector must never return a sb_secret_ key
+    assert.equal(pickPreferredSupabasePublicKey([secKey, legacyAnon]), legacyAnon);
+    // Secret key selector prefers sb_secret_ even if legacy service_role comes first
+    assert.equal(pickPreferredSupabaseSecretKey([legacySrv, secKey]), secKey);
+    // Server selector priority: sb_publishable_ > sb_secret_ > legacy
+    assert.equal(pickPreferredSupabaseServerKey([legacyAnon, secKey, pubKey]), pubKey);
+    assert.equal(pickPreferredSupabaseServerKey([legacyAnon, secKey]), secKey);
   });
 
   it("cleans whitespace and accidental surrounding quotes from env vars", () => {

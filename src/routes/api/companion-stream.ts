@@ -9,7 +9,7 @@ import {
 } from "@/lib/companion-transport";
 import { getGroqChatModels, markGroqModelUnavailable } from "@/lib/groq-models";
 import { authenticateApiRequest, type AuthGuardResult } from "@/lib/session-security";
-import { cleanSupabaseEnvValue } from "@/lib/supabase-fetch";
+import { cleanSupabaseEnvValue, pickPreferredSupabasePublicKey } from "@/lib/supabase-fetch";
 
 const MessageSchema = z.object({
   role: z.enum(["user", "assistant"]),
@@ -149,28 +149,33 @@ async function authenticateCompanionRequest(request: Request): Promise<AuthGuard
   const url = cleanSupabaseEnvValue(
     readRuntimeEnv("SUPABASE_URL", request) ||
       readRuntimeEnv("VITE_SUPABASE_URL", request) ||
+      readRuntimeEnv("NEXT_PUBLIC_SUPABASE_URL", request) ||
       (typeof process !== "undefined"
-        ? process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ""
+        ? process.env.SUPABASE_URL ||
+          process.env.VITE_SUPABASE_URL ||
+          process.env.NEXT_PUBLIC_SUPABASE_URL ||
+          ""
         : "") ||
       import.meta.env.VITE_SUPABASE_URL ||
       "",
   );
-  const anonKey = cleanSupabaseEnvValue(
-    readRuntimeEnv("SUPABASE_PUBLISHABLE_KEY", request) ||
-      readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request) ||
-      readRuntimeEnv("SUPABASE_ANON_KEY", request) ||
-      readRuntimeEnv("VITE_SUPABASE_ANON_KEY", request) ||
-      (typeof process !== "undefined"
-        ? process.env.SUPABASE_PUBLISHABLE_KEY ||
-          process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-          process.env.SUPABASE_ANON_KEY ||
-          process.env.VITE_SUPABASE_ANON_KEY ||
-          ""
-        : "") ||
-      import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-      import.meta.env.VITE_SUPABASE_ANON_KEY ||
-      "",
-  );
+  const anonKey = pickPreferredSupabasePublicKey([
+    readRuntimeEnv("SUPABASE_PUBLISHABLE_KEY", request),
+    readRuntimeEnv("VITE_SUPABASE_PUBLISHABLE_KEY", request),
+    readRuntimeEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", request),
+    readRuntimeEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY", request),
+    readRuntimeEnv("SUPABASE_ANON_KEY", request),
+    readRuntimeEnv("VITE_SUPABASE_ANON_KEY", request),
+    readRuntimeEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", request),
+    typeof process !== "undefined" ? process.env.SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.VITE_SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY : "",
+    typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY : "",
+    typeof process !== "undefined" ? process.env.SUPABASE_ANON_KEY : "",
+    typeof process !== "undefined" ? process.env.VITE_SUPABASE_ANON_KEY : "",
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+    import.meta.env.VITE_SUPABASE_ANON_KEY,
+  ]);
 
   return authenticateApiRequest(request, { url, anonKey });
 }

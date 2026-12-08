@@ -4,15 +4,27 @@
 import { createClient } from "@supabase/supabase-js";
 import type { Database } from "./types";
 import { supabase } from "./client";
-import { cleanSupabaseEnvValue, createSupabaseOpaqueKeySafeFetch } from "@/lib/supabase-fetch";
+import {
+  cleanSupabaseEnvValue,
+  createSupabaseOpaqueKeySafeFetch,
+  pickPreferredSupabaseSecretKey,
+} from "@/lib/supabase-fetch";
+import { readServerEnv } from "@/lib/b2-storage";
 
 function createSupabaseAdminClient() {
   const SUPABASE_URL = cleanSupabaseEnvValue(
-    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL,
+    readServerEnv("SUPABASE_URL") ||
+      readServerEnv("VITE_SUPABASE_URL") ||
+      readServerEnv("NEXT_PUBLIC_SUPABASE_URL") ||
+      process.env.SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL,
   );
-  const SUPABASE_SECRET_KEY = cleanSupabaseEnvValue(
-    process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY,
-  );
+  const SUPABASE_SECRET_KEY = pickPreferredSupabaseSecretKey([
+    readServerEnv("SUPABASE_SECRET_KEY"),
+    readServerEnv("SUPABASE_SERVICE_ROLE_KEY"),
+    process.env.SUPABASE_SECRET_KEY,
+    process.env.SUPABASE_SERVICE_ROLE_KEY,
+  ]);
 
   if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) {
     console.warn(
