@@ -42,8 +42,6 @@ import {
   getFreshAccessToken,
   OFFLINE_DATA_UPDATED_EVENT,
   OFFLINE_SYNC_SUCCESS_EVENT,
-  resetSessionSyncCache,
-  syncAllToBackblazeB2,
   triggerAutoSync,
 } from "@/lib/offline-supabase";
 import {
@@ -136,19 +134,10 @@ function AuthedLayout() {
   const current =
     NAV.find((n) => (n.exact ? pathname === n.to : pathname.startsWith(n.to))) ?? NAV[0];
 
-  // Preload all main app route chunks right after layout mounts so tab switching is instant
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      for (const item of NAV) {
-        void router.preloadRoute({ to: item.to }).catch(() => {});
-      }
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [router]);
-
-  // Warm the user-profile query in background without blocking route navigation
+  // Warm the user-profile query once with long staleTime so layout + dashboard share it without duplicate fetches
   useQuery({
     queryKey: ["user-profile", user.id],
+    staleTime: 1000 * 60 * 5,
     placeholderData: profileDisplayName
       ? { id: user.id, display_name: profileDisplayName }
       : undefined,
@@ -493,63 +482,43 @@ function GlobalSecurityDialogHost({ userId, userEmail }: { userId: string; userE
   );
 }
 
-function VaultOfflineWarmer({ userId }: { userId: string }) {
+function VaultOfflineWarmer({ userId: _userId }: { userId: string }) {
   const { status, key } = useVault();
   const qc = useQueryClient();
-  const hasWarmed = useRef(false);
+  const lastSyncAtRef = useRef(0);
 
   useEffect(() => {
     if (status !== "unlocked" || !key || typeof window === "undefined") {
-      hasWarmed.current = false;
       return;
     }
 
-    const refreshWhenUnlocked = () => {
+    const syncIfStale = () => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       if (!navigator.onLine) return;
-      resetSessionSyncCache();
+      const now = Date.now();
+      // Throttle background cross-device checks to at most once every 60 seconds
+      if (now - lastSyncAtRef.current < 60_000) return;
+      lastSyncAtRef.current = now;
       triggerAutoSync(0);
-      qc.invalidateQueries({ queryKey: ["notes"] });
-      qc.invalidateQueries({ queryKey: ["diary"] });
-      qc.invalidateQueries({ queryKey: ["gallery"] });
-      qc.invalidateQueries({ queryKey: ["dashboard-counts"] });
+      qc.invalidateQueries({ queryKey: ["notes"], refetchType: "active" });
+      qc.invalidateQueries({ queryKey: ["diary"], refetchType: "active" });
+      qc.invalidateQueries({ queryKey: ["gallery"], refetchType: "active" });
+      qc.invalidateQueries({ queryKey: ["dashboard-counts"], refetchType: "active" });
     };
 
-    window.addEventListener("focus", refreshWhenUnlocked);
-    document.addEventListener("visibilitychange", refreshWhenUnlocked);
-    const periodicInterval = window.setInterval(refreshWhenUnlocked, 20000);
+    const handleOnline = () => {
+      lastSyncAtRef.current = 0;
+      syncIfStale();
+    };
 
-    const timers: number[] = [];
-    if (navigator.onLine) {
-      triggerAutoSync(1500);
-      if (!hasWarmed.current) {
-        hasWarmed.current = true;
-        const scheduleWarm = (fn: () => Promise<unknown>, delayMs: number) => {
-          return window.setTimeout(() => {
-            if (typeof window !== "undefined" && "requestIdleCallback" in window) {
-              window.requestIdleCallback(() => void fn(), { timeout: 10000 });
-            } else {
-              void fn();
-            }
-          }, delayMs);
-        };
-        timers.push(
-          scheduleWarm(async () => {
-            await supabase.from("note_folders").select("id,name,parent_id").eq("user_id", userId);
-            await supabase.from("diary_folders").select("id,name,parent_id").eq("user_id", userId);
-            await syncAllToBackblazeB2().catch(() => {});
-          }, 6000),
-        );
-      }
-    }
+    document.addEventListener("visibilitychange", syncIfStale);
+    window.addEventListener("online", handleOnline);
 
     return () => {
-      window.removeEventListener("focus", refreshWhenUnlocked);
-      document.removeEventListener("visibilitychange", refreshWhenUnlocked);
-      window.clearInterval(periodicInterval);
-      for (const t of timers) window.clearTimeout(t);
+      document.removeEventListener("visibilitychange", syncIfStale);
+      window.removeEventListener("online", handleOnline);
     };
-  }, [status, key, userId, qc]);
+  }, [status, key, qc]);
 
   return null;
 }

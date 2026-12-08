@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import {
@@ -24,7 +24,21 @@ import {
   Image as ImageIcon,
 } from "lucide-react";
 import { useVault } from "@/lib/vault";
-import { decryptBytes, decryptField, decryptText, encryptBlob, encryptText } from "@/lib/crypto";
+import {
+  decryptBytes,
+  decryptField,
+  decryptText,
+  encryptBlob,
+  encryptText,
+  peekCachedDecryptedText,
+} from "@/lib/crypto";
+import {
+  enqueueSerialMediaTask,
+  mergeProgressiveBatch,
+  parseSortableTimestamp,
+  runScopedSerialDecryption,
+  sortMostRecentFirst,
+} from "@/lib/progressive-decrypt";
 import { useBrowserDraft } from "@/lib/browser-drafts";
 import { folderOptions, folderWithDescendants, type FolderRow } from "@/lib/folders";
 import {
@@ -74,6 +88,7 @@ type DecodedItem = {
   galleryFolderId: string | null;
   noteFolderId: string | null;
   originTitle?: string | null;
+  decrypting?: boolean;
 };
 
 type GalleryTab = "gallery" | "notes" | "diary" | "all";
@@ -206,79 +221,38 @@ function GalleryPage() {
 
       if (galleryRes.error) throw galleryRes.error;
 
-      // Map diary entries and decrypt their titles
-      const diaryMap = new Map<string, { id: string; title: string | null }>();
-      for (const d of (diaryRes.data ?? []) as {
+      // Index raw diary & note rows by path first (0ms — defer decryption until each item's serial turn)
+      type RawDiaryMeta = {
         id: string;
         image_path: string | null;
         title: string | null;
         content: string;
         iv: string | null;
-      }[]) {
-        if (!d.image_path) continue;
-        let plainTitle = d.title;
-        if (!plainTitle && d.iv && d.content && key) {
-          try {
-            const dec = await decryptText(key, d.content, d.iv);
-            const parsed = JSON.parse(dec) as { t?: string };
-            plainTitle = parsed.t || null;
-          } catch {
-            // ignore
-          }
-        }
-        diaryMap.set(d.image_path, { id: d.id, title: plainTitle });
-      }
-
-      // Map notes and extract their actual image IV (ii), MIME (im), and title (t)
-      const notesMap = new Map<
-        string,
-        {
-          id: string;
-          folder_id: string | null;
-          title: string;
-          imageIv: string | null;
-          imageMime: string | null;
-        }
-      >();
-      for (const n of (notesRes.data ?? []) as {
+        created_at: string;
+      };
+      type RawNoteMeta = {
         id: string;
         content: string;
         image_url: string | null;
         folder_id: string | null;
         created_at: string;
         iv: string | null;
-      }[]) {
-        if (!n.image_url) continue;
-        let noteTitle = "";
-        let noteImageIv: string | null = null;
-        let noteImageMime: string | null = null;
+      };
 
-        if (n.iv && n.content && key) {
-          try {
-            const dec = await decryptText(key, n.content, n.iv);
-            const parsed = JSON.parse(dec) as { t?: string; ii?: string; im?: string };
-            noteTitle = parsed.t || "";
-            noteImageIv = parsed.ii || null;
-            noteImageMime = parsed.im || null;
-          } catch {
-            // ignore
-          }
-        }
+      const diaryRawMap = new Map<string, RawDiaryMeta>();
+      for (const d of (diaryRes.data ?? []) as RawDiaryMeta[]) {
+        if (d.image_path) diaryRawMap.set(d.image_path, d);
+      }
 
-        notesMap.set(n.image_url, {
-          id: n.id,
-          folder_id: n.folder_id,
-          title: noteTitle,
-          imageIv: noteImageIv,
-          imageMime: noteImageMime,
-        });
+      const notesRawMap = new Map<string, RawNoteMeta>();
+      for (const n of (notesRes.data ?? []) as RawNoteMeta[]) {
+        if (n.image_url) notesRawMap.set(n.image_url, n);
       }
 
       const rawRows = (galleryRes.data ?? []) as unknown as ImageRowRaw[];
       const seenPaths = new Set(rawRows.map((r) => r.storage_path));
 
-      // Build list from gallery_images rows with precise bucket and source detection
-      const combinedItems: {
+      type CombinedGalleryRaw = {
         id: string;
         storage_path: string;
         bucket: "gallery" | "media";
@@ -290,28 +264,24 @@ function GalleryPage() {
         source: "gallery" | "diary" | "notes";
         galleryFolderId: string | null;
         noteFolderId: string | null;
-        originTitle?: string | null;
-      }[] = rawRows.map((r) => {
-        let source: "gallery" | "diary" | "notes" = "gallery";
-        let noteFolderId: string | null = null;
-        const galleryFolderId: string | null = null;
-        let originTitle: string | null = null;
-        let bucket: "gallery" | "media" = "gallery";
-        let itemIv = r.iv;
-        let itemMime = r.mime;
+        rawDiary?: RawDiaryMeta;
+        rawNote?: RawNoteMeta;
+      };
 
-        if (notesMap.has(r.storage_path)) {
+      const combinedItems: CombinedGalleryRaw[] = rawRows.map((r) => {
+        const rawNote = notesRawMap.get(r.storage_path);
+        const rawDiary = !rawNote ? diaryRawMap.get(r.storage_path) : undefined;
+        let source: "gallery" | "diary" | "notes" = "gallery";
+        let bucket: "gallery" | "media" = "gallery";
+        let noteFolderId: string | null = null;
+
+        if (rawNote) {
           source = "notes";
-          bucket = "media"; // Note images are stored in "media" bucket
-          const nInfo = notesMap.get(r.storage_path);
-          noteFolderId = nInfo?.folder_id ?? null;
-          originTitle = nInfo?.title || "Note Photo";
-          if (!itemIv && nInfo?.imageIv) itemIv = nInfo.imageIv;
-          if (!itemMime && nInfo?.imageMime) itemMime = nInfo.imageMime;
-        } else if (diaryMap.has(r.storage_path)) {
+          bucket = "media";
+          noteFolderId = rawNote.folder_id ?? null;
+        } else if (rawDiary) {
           source = "diary";
           bucket = "gallery";
-          originTitle = diaryMap.get(r.storage_path)?.title ?? "Diary Photo";
         }
 
         return {
@@ -321,24 +291,19 @@ function GalleryPage() {
           captionRaw: r.caption,
           captionIv: r.caption_iv,
           created_at: r.created_at,
-          iv: itemIv,
-          mime: itemMime,
+          iv: r.iv,
+          mime: r.mime,
           source,
-          galleryFolderId,
+          galleryFolderId: null,
           noteFolderId,
-          originTitle,
+          rawDiary,
+          rawNote,
         };
       });
 
       // Include standalone note images not present in gallery_images table
-      for (const n of (notesRes.data ?? []) as {
-        id: string;
-        image_url: string | null;
-        folder_id: string | null;
-        created_at: string;
-      }[]) {
+      for (const n of (notesRes.data ?? []) as RawNoteMeta[]) {
         if (n.image_url && !seenPaths.has(n.image_url)) {
-          const nInfo = notesMap.get(n.image_url);
           combinedItems.push({
             id: `note-${n.id}`,
             storage_path: n.image_url,
@@ -346,25 +311,20 @@ function GalleryPage() {
             captionRaw: null,
             captionIv: null,
             created_at: n.created_at,
-            iv: nInfo?.imageIv ?? null, // Use actual decrypted note image IV (not note.iv!)
-            mime: nInfo?.imageMime ?? "image/jpeg",
+            iv: null,
+            mime: "image/jpeg",
             source: "notes",
             galleryFolderId: null,
             noteFolderId: n.folder_id,
-            originTitle: nInfo?.title || "Note Photo",
+            rawNote: n,
           });
           seenPaths.add(n.image_url);
         }
       }
 
       // Include standalone diary images not in gallery_images table
-      for (const d of (diaryRes.data ?? []) as {
-        id: string;
-        image_path: string | null;
-        created_at: string;
-      }[]) {
+      for (const d of (diaryRes.data ?? []) as RawDiaryMeta[]) {
         if (d.image_path && !seenPaths.has(d.image_path)) {
-          const dInfo = diaryMap.get(d.image_path);
           combinedItems.push({
             id: `diary-${d.id}`,
             storage_path: d.image_path,
@@ -377,7 +337,7 @@ function GalleryPage() {
             source: "diary",
             galleryFolderId: null,
             noteFolderId: null,
-            originTitle: dInfo?.title || "Diary Photo",
+            rawDiary: d,
           });
           seenPaths.add(d.image_path);
         }
@@ -385,71 +345,158 @@ function GalleryPage() {
 
       if (!combinedItems.length) return [];
 
+      // Always sort most-recent-first before decrypting captions & metadata
+      const orderedItems = sortMostRecentFirst(combinedItems, (i) => i.created_at);
+
       // Warm batch signed URLs in the background without blocking Gallery render
-      const galleryPaths = combinedItems
-        .filter((i) => i.bucket === "gallery")
-        .map((i) => i.storage_path);
-      const mediaPaths = combinedItems
-        .filter((i) => i.bucket === "media")
-        .map((i) => i.storage_path);
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        const galleryPaths = orderedItems
+          .filter((i) => i.bucket === "gallery")
+          .map((i) => i.storage_path);
+        const mediaPaths = orderedItems
+          .filter((i) => i.bucket === "media")
+          .map((i) => i.storage_path);
 
-      if (galleryPaths.length > 0) {
-        void supabase.storage.from("gallery").createSignedUrls(galleryPaths, 60 * 60);
+        if (galleryPaths.length > 0) {
+          void supabase.storage.from("gallery").createSignedUrls(galleryPaths, 60 * 60);
+        }
+        if (mediaPaths.length > 0) {
+          void supabase.storage.from("media").createSignedUrls(mediaPaths, 60 * 60);
+        }
       }
-      if (mediaPaths.length > 0) {
-        void supabase.storage.from("media").createSignedUrls(mediaPaths, 60 * 60);
-      }
 
-      return Promise.all(
-        combinedItems.map(async (img) => {
-          let captionPlain = img.captionRaw ?? "";
-          let itemSource = img.source;
-          let itemNoteFolderId = img.noteFolderId;
-          let itemGalleryFolderId = img.galleryFolderId;
+      const decryptGalleryItem = async (img: CombinedGalleryRaw): Promise<DecodedItem> => {
+        let captionPlain = img.captionRaw ?? "";
+        let itemSource = img.source;
+        let itemNoteFolderId = img.noteFolderId;
+        let itemGalleryFolderId = img.galleryFolderId;
+        let itemIv = img.iv;
+        let itemMime = img.mime;
+        let originTitle: string | null = null;
 
-          if (img.captionRaw && img.captionIv && key) {
+        if (img.rawNote) {
+          originTitle = "Note Photo";
+          if (img.rawNote.iv && img.rawNote.content && key) {
             try {
-              const decrypted = await decryptText(key, img.captionRaw, img.captionIv);
-              if (decrypted.startsWith("{") && decrypted.endsWith("}")) {
-                try {
-                  const parsed = JSON.parse(decrypted) as {
-                    text?: string;
-                    source?: "gallery" | "diary" | "notes";
-                    folderId?: string | null;
-                  };
-                  captionPlain = parsed.text || "";
-                  if (parsed.source) itemSource = parsed.source;
-                  if (parsed.folderId !== undefined) {
-                    if (itemSource === "gallery") itemGalleryFolderId = parsed.folderId;
-                    if (itemSource === "notes") itemNoteFolderId = parsed.folderId;
-                  }
-                } catch {
-                  captionPlain = decrypted;
-                }
-              } else {
-                captionPlain = decrypted;
-              }
+              const dec = await decryptText(key, img.rawNote.content, img.rawNote.iv);
+              const parsed = JSON.parse(dec) as { t?: string; ii?: string; im?: string };
+              if (parsed.t) originTitle = parsed.t;
+              if (!itemIv && parsed.ii) itemIv = parsed.ii;
+              if ((!itemMime || itemMime === "image/jpeg") && parsed.im) itemMime = parsed.im;
             } catch {
-              captionPlain = "[encrypted]";
+              // ignore
             }
           }
+        } else if (img.rawDiary) {
+          originTitle = img.rawDiary.title || "Diary Photo";
+          if (!img.rawDiary.title && img.rawDiary.iv && img.rawDiary.content && key) {
+            try {
+              const dec = await decryptText(key, img.rawDiary.content, img.rawDiary.iv);
+              const parsed = JSON.parse(dec) as { t?: string };
+              if (parsed.t) originTitle = parsed.t;
+            } catch {
+              // ignore
+            }
+          }
+        }
 
-          return {
+        if (img.captionRaw && img.captionIv && key) {
+          try {
+            const decrypted = await decryptText(key, img.captionRaw, img.captionIv);
+            if (decrypted.startsWith("{") && decrypted.endsWith("}")) {
+              try {
+                const parsed = JSON.parse(decrypted) as {
+                  text?: string;
+                  source?: "gallery" | "diary" | "notes";
+                  folderId?: string | null;
+                };
+                captionPlain = parsed.text || "";
+                if (parsed.source) itemSource = parsed.source;
+                if (parsed.folderId !== undefined) {
+                  if (itemSource === "gallery") itemGalleryFolderId = parsed.folderId;
+                  if (itemSource === "notes") itemNoteFolderId = parsed.folderId;
+                }
+              } catch {
+                captionPlain = decrypted;
+              }
+            } else {
+              captionPlain = decrypted;
+            }
+          } catch {
+            captionPlain = "[encrypted]";
+          }
+        }
+
+        return {
+          id: img.id,
+          storage_path: img.storage_path,
+          bucket: img.bucket,
+          caption: captionPlain,
+          created_at: img.created_at,
+          signedUrl: "",
+          iv: itemIv,
+          mime: itemMime,
+          source: itemSource,
+          galleryFolderId: itemGalleryFolderId,
+          noteFolderId: itemNoteFolderId,
+          originTitle,
+          decrypting: false,
+        };
+      };
+
+      const isItemMetadataInstant = (img: CombinedGalleryRaw): boolean => {
+        if (!key) return true;
+        const captionReady =
+          !img.captionRaw ||
+          !img.captionIv ||
+          peekCachedDecryptedText(key, img.captionRaw, img.captionIv) !== undefined;
+        const noteReady =
+          !img.rawNote?.iv ||
+          peekCachedDecryptedText(key, img.rawNote.content, img.rawNote.iv) !== undefined;
+        const diaryReady =
+          !img.rawDiary ||
+          Boolean(img.rawDiary.title) ||
+          !img.rawDiary.iv ||
+          peekCachedDecryptedText(key, img.rawDiary.content, img.rawDiary.iv) !== undefined;
+        return captionReady && noteReady && diaryReady;
+      };
+
+      const handle = await runScopedSerialDecryption<CombinedGalleryRaw, DecodedItem>(
+        `gallery:${user.id}`,
+        {
+          items: orderedItems,
+          getId: (i) => i.id,
+          initialCount: 8,
+          initialBudgetMs: 24,
+          flushEvery: 3,
+          flushIntervalMs: 60,
+          isInstant: isItemMetadataInstant,
+          makePlaceholder: (img) => ({
             id: img.id,
             storage_path: img.storage_path,
             bucket: img.bucket,
-            caption: captionPlain,
+            caption: "",
             created_at: img.created_at,
             signedUrl: "",
             iv: img.iv,
             mime: img.mime,
-            source: itemSource,
-            galleryFolderId: itemGalleryFolderId,
-            noteFolderId: itemNoteFolderId,
-            originTitle: img.originTitle,
-          };
-        }),
+            source: img.source,
+            galleryFolderId: img.galleryFolderId,
+            noteFolderId: img.noteFolderId,
+            originTitle:
+              img.source === "notes" ? "Note Photo" : img.source === "diary" ? "Diary Photo" : null,
+            decrypting: !isItemMetadataInstant(img),
+          }),
+          decryptItem: decryptGalleryItem,
+          onBatch: (batch) => {
+            qc.setQueryData<DecodedItem[]>(["gallery", user.id], (prev) =>
+              mergeProgressiveBatch(prev, batch, (item) => Boolean(item.decrypting)),
+            );
+          },
+        },
       );
+
+      return handle.initialItems;
     },
   });
 
@@ -1460,6 +1507,7 @@ function GalleryPage() {
                     mime={img.mime}
                     alt={img.caption || ""}
                     cryptoKey={key}
+                    createdAt={img.created_at}
                   />
 
                   {/* Hover Lightbox Badge */}
@@ -1637,7 +1685,8 @@ function GalleryPage() {
 }
 
 // Resilient Decrypted Image Renderer
-// Tries primary bucket -> falls back to alternative bucket -> dynamically signs URL if missing
+// Uses serial priority decryption (newest / visible-in-viewport first) so opening
+// Gallery never freezes the UI thread with dozens of simultaneous image decryptions.
 const DecryptedGalleryPhoto = memo(function DecryptedGalleryPhoto({
   bucket,
   storagePath,
@@ -1646,6 +1695,7 @@ const DecryptedGalleryPhoto = memo(function DecryptedGalleryPhoto({
   mime,
   alt,
   cryptoKey,
+  createdAt,
   fullscreen,
 }: {
   bucket: "gallery" | "media";
@@ -1655,13 +1705,36 @@ const DecryptedGalleryPhoto = memo(function DecryptedGalleryPhoto({
   mime: string | null;
   alt: string;
   cryptoKey: CryptoKey | null;
+  createdAt?: string;
   fullscreen?: boolean;
 }) {
+  const placeholderRef = useRef<HTMLDivElement | null>(null);
   const [src, setSrc] = useState<string | null>(
     () =>
       peekDecryptedMediaUrl(bucket, storagePath, iv) ??
       peekDecryptedMediaUrl(bucket, storagePath, null),
   );
+  const [inView, setInView] = useState<boolean>(Boolean(fullscreen));
+
+  useEffect(() => {
+    if (fullscreen || src || inView) return;
+    const el = placeholderRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: "240px 0px" },
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [fullscreen, src, inView]);
 
   useEffect(() => {
     const cachedUrl =
@@ -1671,96 +1744,109 @@ const DecryptedGalleryPhoto = memo(function DecryptedGalleryPhoto({
       setSrc(cachedUrl);
       return;
     }
+    if (!inView && !fullscreen) return;
 
-    let cancelled = false;
+    const controller = new AbortController();
+    const isCancelled = () => controller.signal.aborted;
+    const priority = fullscreen
+      ? Number.MAX_SAFE_INTEGER
+      : parseSortableTimestamp(createdAt) || Date.now();
 
-    (async () => {
-      try {
-        // 1. Check local IndexedDB blob first before making any network signed-URL call
-        const altBucket = bucket === "gallery" ? "media" : "gallery";
-        let localRecord = await getStorageBlobRecord(bucket, storagePath);
-        if (!localRecord?.buffer) {
-          localRecord = await getStorageBlobRecord(altBucket, storagePath);
-        }
-
-        let bytes: ArrayBuffer | null = localRecord?.buffer ?? null;
-        let currentSignedUrl = initialSignedUrl;
-
-        // 2. Only request a signed URL and download if not yet cached in IndexedDB
-        if (!bytes) {
-          if (!currentSignedUrl) {
-            try {
-              const { data } = await supabase.storage
-                .from(bucket)
-                .createSignedUrl(storagePath, 3600);
-              currentSignedUrl =
-                data?.signedUrl || (data as { signedURL?: string })?.signedURL || "";
-            } catch {
-              // ignore
-            }
+    void enqueueSerialMediaTask(
+      async () => {
+        if (isCancelled()) return;
+        try {
+          // 1. Check local IndexedDB blob first before making any network signed-URL call
+          const altBucket = bucket === "gallery" ? "media" : "gallery";
+          let localRecord = await getStorageBlobRecord(bucket, storagePath);
+          if (!localRecord?.buffer) {
+            localRecord = await getStorageBlobRecord(altBucket, storagePath);
           }
-          if (currentSignedUrl) {
-            bytes = await fetchStorageBytesWithOfflineCache(bucket, storagePath, currentSignedUrl);
-          }
+
+          let bytes: ArrayBuffer | null = localRecord?.buffer ?? null;
+          let currentSignedUrl = initialSignedUrl;
+
+          // 2. Only request a signed URL and download if not yet cached in IndexedDB
           if (!bytes) {
-            try {
-              const { data: altData } = await supabase.storage
-                .from(altBucket)
-                .createSignedUrl(storagePath, 3600);
-              const altUrl =
-                altData?.signedUrl || (altData as { signedURL?: string })?.signedURL || "";
-              if (altUrl) {
-                bytes = await fetchStorageBytesWithOfflineCache(altBucket, storagePath, altUrl);
+            if (!currentSignedUrl) {
+              try {
+                const { data } = await supabase.storage
+                  .from(bucket)
+                  .createSignedUrl(storagePath, 3600);
+                currentSignedUrl =
+                  data?.signedUrl || (data as { signedURL?: string })?.signedURL || "";
+              } catch {
+                // ignore
               }
-            } catch {
-              // ignore
+            }
+            if (currentSignedUrl && !isCancelled()) {
+              bytes = await fetchStorageBytesWithOfflineCache(
+                bucket,
+                storagePath,
+                currentSignedUrl,
+              );
+            }
+            if (!bytes && !isCancelled()) {
+              try {
+                const { data: altData } = await supabase.storage
+                  .from(altBucket)
+                  .createSignedUrl(storagePath, 3600);
+                const altUrl =
+                  altData?.signedUrl || (altData as { signedURL?: string })?.signedURL || "";
+                if (altUrl) {
+                  bytes = await fetchStorageBytesWithOfflineCache(altBucket, storagePath, altUrl);
+                }
+              } catch {
+                // ignore
+              }
             }
           }
-        }
 
-        const safeMime =
-          mime && ["image/jpeg", "image/png", "image/webp", "image/gif"].includes(mime)
-            ? mime
-            : "image/jpeg";
+          const safeMime =
+            mime && ["image/jpeg", "image/png", "image/webp", "image/gif"].includes(mime)
+              ? mime
+              : "image/jpeg";
 
-        if (iv) {
-          if (!bytes || !cryptoKey || cancelled) return;
-          const pt = await decryptBytes(cryptoKey, bytes, iv);
-          const objectUrl = URL.createObjectURL(new Blob([pt], { type: safeMime }));
-          setDecryptedMediaUrl(bucket, storagePath, iv, objectUrl);
-          if (!cancelled) setSrc(objectUrl);
-          return;
-        }
-
-        // Legacy unencrypted image fallback (only when iv is null)
-        if (!iv && !cancelled) {
-          if (bytes) {
-            const objectUrl = URL.createObjectURL(new Blob([bytes], { type: safeMime }));
+          if (iv) {
+            if (!bytes || !cryptoKey || isCancelled()) return;
+            const pt = await decryptBytes(cryptoKey, bytes, iv);
+            const objectUrl = URL.createObjectURL(new Blob([pt], { type: safeMime }));
             setDecryptedMediaUrl(bucket, storagePath, iv, objectUrl);
-            if (!cancelled) setSrc(objectUrl);
+            if (!isCancelled()) setSrc(objectUrl);
             return;
           }
-          const directUrl = await fetchStorageUrlWithOfflineCache(
-            bucket,
-            storagePath,
-            currentSignedUrl,
-          );
-          if (!cancelled && directUrl) {
-            setSrc(directUrl);
-            return;
+
+          // Legacy unencrypted image fallback (only when iv is null)
+          if (!iv && !isCancelled()) {
+            if (bytes) {
+              const objectUrl = URL.createObjectURL(new Blob([bytes], { type: safeMime }));
+              setDecryptedMediaUrl(bucket, storagePath, iv, objectUrl);
+              if (!isCancelled()) setSrc(objectUrl);
+              return;
+            }
+            const directUrl = await fetchStorageUrlWithOfflineCache(
+              bucket,
+              storagePath,
+              currentSignedUrl,
+            );
+            if (!isCancelled() && directUrl) {
+              setSrc(directUrl);
+              return;
+            }
           }
+        } catch {
+          // failed image load
         }
-      } catch {
-        // failed image load
-      }
-    })();
+      },
+      { priority, signal: controller.signal },
+    );
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [bucket, storagePath, initialSignedUrl, iv, mime, cryptoKey]);
+  }, [bucket, storagePath, initialSignedUrl, iv, mime, cryptoKey, createdAt, fullscreen, inView]);
 
-  if (!src) return <div className="size-full animate-pulse bg-secondary/50" />;
+  if (!src) return <div ref={placeholderRef} className="size-full animate-pulse bg-secondary/50" />;
   return (
     <img
       src={src}

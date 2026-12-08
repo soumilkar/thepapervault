@@ -335,8 +335,13 @@ function createSupabaseClient(): SupabaseClient<Database> {
 
     const origGetSession = client.auth.getSession.bind(client.auth);
     client.auth.getSession = async () => {
-      // Fast path: if we already have a valid non-expired cached session in memory, return it immediately
+      // Fast path: if we already have a cached session in memory/localStorage
       const cached = getCachedAuthSession() as Session | null;
+      // When offline, return the cached user session immediately even if the access token expired
+      // so offline mode never hangs waiting on a doomed token-refresh network call.
+      if (typeof navigator !== "undefined" && !navigator.onLine && cached?.user) {
+        return { data: { session: cached }, error: null };
+      }
       const nowSec = Math.floor(Date.now() / 1000);
       if (
         cached?.user &&

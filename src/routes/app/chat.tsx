@@ -4,14 +4,15 @@ import { Sparkles, Plus, Trash2, MessageSquare, Menu } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { useVault } from "@/lib/vault";
-import { decryptText, encryptText } from "@/lib/crypto";
+import { decryptText, encryptText, peekCachedDecryptedText } from "@/lib/crypto";
+import { mergeProgressiveBatch, runScopedSerialDecryption } from "@/lib/progressive-decrypt";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 export const Route = createFileRoute("/app/chat")({
   component: ChatLayout,
 });
 
-type SessionRow = { id: string; title: string; last_message_at: string };
+type SessionRow = { id: string; title: string; last_message_at: string; decrypting?: boolean };
 
 const MAX_SESSIONS = 7;
 const CHAT_INACTIVITY_TTL_MS = 30 * 24 * 60 * 60 * 1000; // Auto-delete threads inactive for 1 month (30 days)
@@ -55,30 +56,58 @@ function ChatLayout() {
       if (excessIds.length > 0) {
         void supabase.from("chat_sessions").delete().in("id", excessIds).eq("user_id", user.id);
       }
-      const rows: SessionRow[] = await Promise.all(
-        kept.map(async (r) => {
-          let title = r.title;
-          if (r.title_iv) {
-            title = "Conversation";
-            if (key) {
-              try {
-                title = await decryptText(key, r.title, r.title_iv);
-              } catch {
-                // keep fallback
+      type RawSession = {
+        id: string;
+        title: string;
+        title_iv: string | null;
+        last_message_at: string;
+      };
+      const handle = await runScopedSerialDecryption<RawSession, SessionRow>(
+        `chat-sessions:${user.id}`,
+        {
+          items: kept as RawSession[],
+          getId: (r) => r.id,
+          initialCount: 3,
+          initialBudgetMs: 18,
+          flushEvery: 2,
+          flushIntervalMs: 50,
+          isInstant: (r) =>
+            !r.title_iv || !key || peekCachedDecryptedText(key, r.title, r.title_iv) !== undefined,
+          makePlaceholder: (r) => ({
+            id: r.id,
+            title: "Conversation",
+            last_message_at: r.last_message_at,
+            decrypting: Boolean(r.title_iv && key),
+          }),
+          decryptItem: async (r) => {
+            let title = r.title;
+            if (r.title_iv) {
+              title = "Conversation";
+              if (key) {
+                try {
+                  title = await decryptText(key, r.title, r.title_iv);
+                } catch {
+                  // keep fallback
+                }
               }
+            } else if (key && r.title) {
+              const enc = await encryptText(key, r.title);
+              void supabase
+                .from("chat_sessions")
+                .update({ title: enc.ct, title_iv: enc.iv })
+                .eq("id", r.id)
+                .eq("user_id", user.id);
             }
-          } else if (key && r.title) {
-            const enc = await encryptText(key, r.title);
-            void supabase
-              .from("chat_sessions")
-              .update({ title: enc.ct, title_iv: enc.iv })
-              .eq("id", r.id)
-              .eq("user_id", user.id);
-          }
-          return { id: r.id, title, last_message_at: r.last_message_at };
-        }),
+            return { id: r.id, title, last_message_at: r.last_message_at, decrypting: false };
+          },
+          onBatch: (batch) => {
+            setSessions((prev) =>
+              mergeProgressiveBatch(prev, batch, (item) => Boolean(item.decrypting)),
+            );
+          },
+        },
       );
-      setSessions(rows);
+      setSessions(handle.initialItems);
     }
     setLoading(false);
   }, [user.id, key]);

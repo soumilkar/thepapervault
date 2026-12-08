@@ -49,6 +49,7 @@ function Dashboard() {
 
   const profileQuery = useQuery({
     queryKey: ["user-profile", user.id],
+    staleTime: 1000 * 60 * 5,
     placeholderData: profileDisplayName
       ? { id: user.id, display_name: profileDisplayName }
       : undefined,
@@ -133,6 +134,7 @@ function Dashboard() {
 
   const feed = useQuery({
     queryKey: ["public-diary-feed"],
+    staleTime: 1000 * 60 * 2,
     queryFn: async (): Promise<PublicDiary[]> => {
       const { data, error } = await supabase
         .from("diary_entries")

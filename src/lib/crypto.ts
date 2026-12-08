@@ -476,6 +476,17 @@ export function clearCryptoCache(options?: { preserveKey?: CryptoKey | null }): 
   }
 }
 
+export function peekCachedDecryptedText(
+  key: CryptoKey | null | undefined,
+  ctB64: string | null | undefined,
+  ivB64: string | null | undefined,
+): string | undefined {
+  if (!key || !ctB64 || !ivB64) return undefined;
+  const keyMap = decryptTextCache.get(key);
+  if (!keyMap) return undefined;
+  return keyMap.get(`${ivB64}:${ctB64}`);
+}
+
 export async function decryptText(key: CryptoKey, ctB64: string, ivB64: string): Promise<string> {
   let keyMap = decryptTextCache.get(key);
   const cacheKey = `${ivB64}:${ctB64}`;

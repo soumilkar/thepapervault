@@ -1,29 +1,27 @@
-const CACHE_NAME = "papervault-core-v3";
-const FONT_CACHE = "papervault-fonts-v2";
-
+const CACHE_NAME = "papervault-core-v4";
 const STATIC_PRECACHE = [
   "/",
+  "/app",
   "/manifest.webmanifest",
-  "/manifest.json",
   "/icon.svg",
-  "/pwa-192x192.png",
-  "/pwa-512x512.png",
-  "/pwa-maskable-512x512.png",
+  "/icon-192.png",
+  "/icon-512.png",
   "/apple-touch-icon.png",
 ];
+const NAVIGATION_NETWORK_TIMEOUT_MS = 900;
 
 self.addEventListener("install", (event) => {
-  self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) =>
-      Promise.allSettled(
-        STATIC_PRECACHE.map((url) =>
-          fetch(url, { credentials: "same-origin" }).then((res) => {
-            if (res.ok) return cache.put(url, res);
-          }),
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        Promise.allSettled(
+          STATIC_PRECACHE.map((url) =>
+            cache.add(new Request(url, { cache: "reload" })).catch(() => {}),
+          ),
         ),
-      ),
-    ),
+      )
+      .then(() => self.skipWaiting()),
   );
 });
 
@@ -32,13 +30,52 @@ self.addEventListener("activate", (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(
-          keys.filter((k) => k !== CACHE_NAME && k !== FONT_CACHE).map((k) => caches.delete(k)),
-        ),
+        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
       )
       .then(() => self.clients.claim()),
   );
 });
+
+function isStaticAsset(url) {
+  if (url.origin !== self.location.origin) return false;
+  if (url.pathname.startsWith("/assets/")) return true;
+  return /\.(?:js|mjs|css|woff2?|ttf|otf|png|jpg|jpeg|svg|webp|ico|webmanifest)$/i.test(
+    url.pathname,
+  );
+}
+
+function isAppShellPath(pathname) {
+  return pathname === "/" || pathname === "/app" || pathname.startsWith("/app/");
+}
+
+async function cacheNavigationShell(cache, request, pathname, response) {
+  if (!response || !response.ok) return;
+  const ct = response.headers.get("content-type") || "";
+  if (!ct.includes("text/html")) return;
+  try {
+    if (pathname === "/") {
+      await cache.put("/", response.clone());
+    } else if (isAppShellPath(pathname)) {
+      await Promise.all([
+        cache.put(pathname, response.clone()),
+        cache.put("/app", response.clone()),
+      ]);
+    } else {
+      await cache.put(request, response.clone());
+    }
+  } catch {
+    // ignore cache quota errors
+  }
+}
+
+async function findCachedShell(cache, pathname) {
+  return (
+    (await cache.match(pathname)) ||
+    (pathname.startsWith("/app") ? await cache.match("/app") : null) ||
+    (await cache.match("/")) ||
+    (await cache.match("/app"))
+  );
+}
 
 self.addEventListener("fetch", (event) => {
   const { request } = event;
@@ -46,87 +83,95 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
 
-  // Never intercept API routes, Vite module requests, or query-string requests
+  // Never intercept cross-origin requests (Supabase, Groq, iTunes, etc.)
+  if (url.origin !== self.location.origin) return;
+
+  // Never intercept API routes or SSE streams
+  if (url.pathname.startsWith("/api/")) return;
+
+  // Never cache Vite HMR or dev endpoints
   if (
-    url.pathname.startsWith("/api/") ||
-    url.pathname.startsWith("/src/") ||
-    url.pathname.startsWith("/node_modules/") ||
     url.pathname.startsWith("/@") ||
-    url.pathname.startsWith("/__vite") ||
-    url.search.length > 0
+    url.pathname.startsWith("/__") ||
+    url.pathname.startsWith("/node_modules/")
   ) {
     return;
   }
 
-  // Cache Google Fonts
-  if (url.hostname === "fonts.googleapis.com" || url.hostname === "fonts.gstatic.com") {
+  // Static hashed assets, fonts, scripts, styles, and icons -> CacheFirst for instant offline boot
+  if (isStaticAsset(url)) {
     event.respondWith(
-      caches.open(FONT_CACHE).then(async (cache) => {
+      caches.open(CACHE_NAME).then(async (cache) => {
         const cached = await cache.match(request);
         if (cached) return cached;
         try {
-          const res = await fetch(request);
-          if (res.ok || res.type === "opaque") {
-            cache.put(request, res.clone());
+          const response = await fetch(request);
+          if (response && response.ok && response.type === "basic") {
+            cache.put(request, response.clone()).catch(() => {});
           }
-          return res;
+          return response;
         } catch {
-          return cached || new Response("", { status: 504 });
+          return new Response("", { status: 504 });
         }
       }),
     );
     return;
   }
 
-  // Same origin requests
-  if (url.origin !== self.location.origin) return;
-
-  // HTML page navigations: NetworkFirst with app-shell fallback
+  // SPA HTML navigations -> instant cached shell when offline or slow network (<900ms race)
   if (request.mode === "navigate") {
     event.respondWith(
-      (async () => {
-        const cache = await caches.open(CACHE_NAME);
-        try {
-          const res = await fetch(request);
-          if (res.ok && (url.pathname === "/" || url.pathname === "/app")) {
-            cache.put(url.pathname, res.clone());
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await findCachedShell(cache, url.pathname);
+
+        // If offline and we have a cached shell, return immediately in <5ms
+        if (cached && typeof self.navigator !== "undefined" && !self.navigator.onLine) {
+          return cached;
+        }
+
+        // If we have a cached shell, race network with a tight timeout so flaky/offline
+        // networks never hang startup, while still refreshing the cache in background.
+        if (cached) {
+          const networkPromise = fetch(request)
+            .then(async (response) => {
+              if (response && response.ok) {
+                await cacheNavigationShell(cache, request, url.pathname, response.clone());
+              }
+              return response;
+            })
+            .catch(() => null);
+
+          event.waitUntil(networkPromise);
+
+          let timeoutId;
+          const timedResult = await Promise.race([
+            networkPromise,
+            new Promise((resolve) => {
+              timeoutId = setTimeout(() => resolve(null), NAVIGATION_NETWORK_TIMEOUT_MS);
+            }),
+          ]);
+          clearTimeout(timeoutId);
+
+          if (timedResult && timedResult.ok) {
+            return timedResult;
           }
-          return res;
+          return cached;
+        }
+
+        // First-ever visit (no cached shell yet): fetch from network and populate cache
+        try {
+          const response = await fetch(request);
+          if (response && response.ok) {
+            await cacheNavigationShell(cache, request, url.pathname, response.clone());
+          }
+          return response;
         } catch {
-          const fallback = (await cache.match("/app")) || (await cache.match("/"));
-          if (fallback) return fallback;
-          return new Response(
-            "<!doctype html><html><head><meta charset='utf-8'><title>The PaperVault</title></head><body style='font-family:serif;background:#f6ede0;color:#4e2412;padding:2rem;text-align:center'><h1>The PaperVault</h1><p>Please connect to the internet to load newly added content.</p></body></html>",
-            { headers: { "Content-Type": "text/html; charset=utf-8" } },
-          );
+          return new Response("Offline", {
+            status: 503,
+            headers: { "Content-Type": "text/plain" },
+          });
         }
-      })(),
+      }),
     );
-    return;
   }
-
-  // Only cache static production build assets, icons, and manifests
-  const isStaticAsset =
-    url.pathname.startsWith("/assets/") ||
-    STATIC_PRECACHE.includes(url.pathname) ||
-    /\.(?:png|svg|ico|webp|woff2?)$/i.test(url.pathname);
-
-  if (!isStaticAsset) return;
-
-  event.respondWith(
-    (async () => {
-      const cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(request);
-      if (cached) return cached;
-      try {
-        const res = await fetch(request);
-        if (res.ok) {
-          cache.put(request, res.clone());
-        }
-        return res;
-      } catch {
-        return new Response("", { status: 504 });
-      }
-    })(),
-  );
 });

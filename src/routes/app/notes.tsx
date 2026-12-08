@@ -36,7 +36,14 @@ import {
   encryptBlob,
   encryptField,
   encryptText,
+  peekCachedDecryptedText,
 } from "@/lib/crypto";
+import {
+  mergeProgressiveBatch,
+  prioritizeProgressiveItem,
+  runScopedSerialDecryption,
+  sortMostRecentFirst,
+} from "@/lib/progressive-decrypt";
 import { folderOptions, folderWithDescendants, type FolderRow } from "@/lib/folders";
 import { transcribeHandwritingFile } from "@/lib/handwriting-ocr";
 import { transcribeVoiceAudioBlob } from "@/lib/voice-transcription";
@@ -147,6 +154,7 @@ type Note = {
   folder_id: string | null;
   created_at: string;
   updated_at: string;
+  decrypting?: boolean;
 };
 type RawNote = {
   id: string;
@@ -285,52 +293,99 @@ function NotesPage() {
     enabled: !!key,
     queryKey: ["notes", user.id],
     queryFn: async (): Promise<Note[]> => {
-      const { data, error } = await supabase.from("notes").select("*").eq("user_id", user.id);
+      const { data, error } = await supabase
+        .from("notes")
+        .select("*")
+        .eq("user_id", user.id)
+        .order("updated_at", { ascending: false })
+        .order("created_at", { ascending: false });
       if (error) throw error;
-      const rows = (data ?? []) as unknown as RawNote[];
+      const rows = sortMostRecentFirst(
+        (data ?? []) as unknown as RawNote[],
+        (r) => r.updated_at || r.created_at,
+      );
 
-      return Promise.all(
-        rows.map(async (r) => {
-          let p: Payload;
-          if (r.iv && key) {
-            try {
-              p = JSON.parse(await decryptText(key, r.content, r.iv)) as Payload;
-              if (r.title !== null || r.tags !== null) {
-                void supabase
-                  .from("notes")
-                  .update({ title: null, tags: null } as never)
-                  .eq("id", r.id)
-                  .eq("user_id", user.id);
-              }
-            } catch {
-              p = { t: "", c: "[Could not unlock this note]" };
-            }
-          } else {
-            p = { t: r.title ?? "", c: r.content, g: r.tags ?? [] };
-            if (key) {
-              const { ct, iv } = await encryptText(key, JSON.stringify(p));
+      const decryptNoteRow = async (r: RawNote): Promise<Note> => {
+        let p: Payload;
+        if (r.iv && key) {
+          try {
+            p = JSON.parse(await decryptText(key, r.content, r.iv)) as Payload;
+            if (r.title !== null || r.tags !== null) {
               void supabase
                 .from("notes")
-                .update({ content: ct, iv, title: null, tags: null } as never)
+                .update({ title: null, tags: null } as never)
                 .eq("id", r.id)
                 .eq("user_id", user.id);
             }
+          } catch {
+            p = { t: "", c: "[Could not unlock this note]" };
           }
-          return {
-            id: r.id,
-            title: p.t ?? "",
-            content: p.c ?? "",
-            tags: p.g ?? [],
-            image_url: r.image_url,
-            image_iv: p.ii ?? null,
-            image_mime: p.im ?? null,
-            voice_notes: normalizeVoiceNotes(p.vn),
-            folder_id: r.folder_id,
-            created_at: r.created_at,
-            updated_at: r.updated_at,
-          };
+        } else {
+          p = { t: r.title ?? "", c: r.content, g: r.tags ?? [] };
+          if (key) {
+            const { ct, iv } = await encryptText(key, JSON.stringify(p));
+            void supabase
+              .from("notes")
+              .update({ content: ct, iv, title: null, tags: null } as never)
+              .eq("id", r.id)
+              .eq("user_id", user.id);
+          }
+        }
+        return {
+          id: r.id,
+          title: p.t ?? "",
+          content: p.c ?? "",
+          tags: p.g ?? [],
+          image_url: r.image_url,
+          image_iv: p.ii ?? null,
+          image_mime: p.im ?? null,
+          voice_notes: normalizeVoiceNotes(p.vn),
+          folder_id: r.folder_id,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+          decrypting: false,
+        };
+      };
+
+      const priorityIds: string[] = [];
+      if (selectedNoteId) priorityIds.push(selectedNoteId);
+      if (draft.activeNoteId && !priorityIds.includes(draft.activeNoteId)) {
+        priorityIds.push(draft.activeNoteId);
+      }
+
+      const handle = await runScopedSerialDecryption<RawNote, Note>(`notes:${user.id}`, {
+        items: rows,
+        getId: (r) => r.id,
+        priorityIds,
+        initialCount: 6,
+        initialBudgetMs: 24,
+        flushEvery: 2,
+        flushIntervalMs: 55,
+        isInstant: (r) =>
+          !r.iv || !key || peekCachedDecryptedText(key, r.content, r.iv) !== undefined,
+        makePlaceholder: (r) => ({
+          id: r.id,
+          title: "",
+          content: "",
+          tags: [],
+          image_url: r.image_url,
+          image_iv: null,
+          image_mime: null,
+          voice_notes: [],
+          folder_id: r.folder_id,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+          decrypting: Boolean(r.iv && key),
         }),
-      );
+        decryptItem: decryptNoteRow,
+        onBatch: (batch) => {
+          qc.setQueryData<Note[]>(["notes", user.id], (prev) =>
+            mergeProgressiveBatch(prev, batch, (item) => Boolean(item.decrypting)),
+          );
+        },
+      });
+
+      return handle.initialItems;
     },
   });
 
@@ -427,6 +482,9 @@ function NotesPage() {
 
   const openNoteInSheet = useCallback(
     (n: Note, editMode = false) => {
+      if (n.decrypting) {
+        prioritizeProgressiveItem(`notes:${user.id}`, n.id);
+      }
       setIsCreatingNew(false);
       setSelectedNoteId(n.id);
       setDraft((c) => ({ ...c, activeNoteId: n.id }));
@@ -440,7 +498,7 @@ function NotesPage() {
       setSheetEditing(editMode);
       setBrowseOpen(false);
     },
-    [setDraft],
+    [setDraft, user.id],
   );
 
   const startNewNote = useCallback(() => {
@@ -1493,7 +1551,11 @@ function NotesPage() {
                         >
                           <div className="flex items-baseline justify-between gap-2">
                             <p className="min-w-0 flex-1 truncate font-serif text-base font-medium leading-snug text-primary">
-                              {n.title || "Untitled"}
+                              {n.decrypting ? (
+                                <span className="inline-block h-4 w-32 animate-pulse rounded bg-secondary/75 align-middle" />
+                              ) : (
+                                n.title || "Untitled"
+                              )}
                             </p>
                             {folderLabel && filterFolder === "all" && (
                               <span className="shrink-0 truncate max-w-[10rem] text-[11px] text-muted-foreground">
@@ -1507,7 +1569,11 @@ function NotesPage() {
                               {formatSheetDate(n.updated_at || n.created_at)}
                             </span>
                             <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                              {previewLine}
+                              {n.decrypting ? (
+                                <span className="inline-block h-3 w-36 animate-pulse rounded bg-secondary/60 align-middle" />
+                              ) : (
+                                previewLine
+                              )}
                             </span>
                           </div>
 
@@ -1661,7 +1727,11 @@ function NotesPage() {
                       >
                         <div className="flex items-baseline justify-between gap-2">
                           <p className="min-w-0 flex-1 truncate font-serif text-base font-medium leading-snug text-primary">
-                            {n.title || "Untitled"}
+                            {n.decrypting ? (
+                              <span className="inline-block h-4 w-32 animate-pulse rounded bg-secondary/75 align-middle" />
+                            ) : (
+                              n.title || "Untitled"
+                            )}
                           </p>
                           {folderLabel && filterFolder === "all" && (
                             <span className="shrink-0 truncate max-w-[7.5rem] text-[11px] text-muted-foreground">
@@ -1675,7 +1745,11 @@ function NotesPage() {
                             {formatSheetDate(n.updated_at || n.created_at)}
                           </span>
                           <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                            {previewLine}
+                            {n.decrypting ? (
+                              <span className="inline-block h-3 w-32 animate-pulse rounded bg-secondary/60 align-middle" />
+                            ) : (
+                              previewLine
+                            )}
                           </span>
                         </div>
 
@@ -1804,22 +1878,28 @@ function NotesPage() {
           <div className="space-y-6 p-6 sm:p-8">
             <div className="border-b border-border/60 pb-4">
               <h2 className="break-words font-serif text-3xl leading-tight text-primary sm:text-4xl">
-                {activeNote.title || "Untitled"}
+                {activeNote.decrypting ? (
+                  <span className="inline-block h-8 w-56 animate-pulse rounded bg-secondary/70 align-middle" />
+                ) : (
+                  activeNote.title || "Untitled"
+                )}
               </h2>
             </div>
 
             <div className="min-h-[200px] space-y-4">
-              {activeNote.content ? (
+              {activeNote.decrypting ? (
+                <div className="space-y-3 pt-2">
+                  <div className="h-4 w-5/6 animate-pulse rounded bg-secondary/60" />
+                  <div className="h-4 w-2/3 animate-pulse rounded bg-secondary/50" />
+                  <div className="h-4 w-3/4 animate-pulse rounded bg-secondary/45" />
+                </div>
+              ) : activeNote.content ? (
                 <RichText className="text-foreground/90">{activeNote.content}</RichText>
               ) : activeNote.voice_notes.length === 0 ? (
                 <p className="italic text-muted-foreground/60">(No content)</p>
               ) : null}
 
-              <VoiceNoteList
-                voiceNotes={activeNote.voice_notes}
-                cryptoKey={key}
-                onTranscribe={handleTranscribeVoiceNote}
-              />
+              <VoiceNoteList voiceNotes={activeNote.voice_notes} cryptoKey={key} />
             </div>
 
             {activeNote.image_url && (

@@ -18,7 +18,6 @@ import cormorant600Url from "@fontsource/cormorant-garamond/files/cormorant-gara
 import nunito400Url from "@fontsource/nunito/files/nunito-latin-400-normal.woff2?url";
 import nunito600Url from "@fontsource/nunito/files/nunito-latin-600-normal.woff2?url";
 import caveat400Url from "@fontsource/caveat/files/caveat-latin-400-normal.woff2?url";
-import { reportLovableError } from "../lib/lovable-error-reporting";
 import { supabase } from "@/integrations/supabase/client";
 
 function NotFoundComponent() {
@@ -38,9 +37,6 @@ function NotFoundComponent() {
 function ErrorComponent({ error, reset }: ErrorComponentProps) {
   console.error(error);
   const router = useRouter();
-  useEffect(() => {
-    reportLovableError(error, { boundary: "tanstack_root_error_component" });
-  }, [error]);
   return (
     <div className="flex min-h-screen items-center justify-center px-4">
       <div className="paper-card max-w-md p-10 text-center">
@@ -195,13 +191,19 @@ function RootComponent() {
     let docTimer: number | null = null;
     const elemTimers = new WeakMap<Element, number>();
 
-    const isMobileOrTablet = () =>
-      window.innerWidth < 1024 ||
-      (typeof window.matchMedia === "function" &&
-        window.matchMedia("(hover: none), (pointer: coarse)").matches);
+    const computeDesktop = () =>
+      window.innerWidth >= 1024 &&
+      !(
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(hover: none), (pointer: coarse)").matches
+      );
+    let isDesktop = computeDesktop();
+    const handleResize = () => {
+      isDesktop = computeDesktop();
+    };
 
     const handleScroll = (e: Event) => {
-      if (isMobileOrTablet()) return;
+      if (!isDesktop) return;
       const target = e.target;
       if (
         !target ||
@@ -209,18 +211,24 @@ function RootComponent() {
         target === document.documentElement ||
         target === document.body
       ) {
-        document.documentElement.setAttribute("data-scrolling", "true");
-        document.body?.setAttribute("data-scrolling", "true");
-        if (docTimer !== null) window.clearTimeout(docTimer);
+        if (docTimer === null) {
+          document.documentElement.setAttribute("data-scrolling", "true");
+          document.body?.setAttribute("data-scrolling", "true");
+        } else {
+          window.clearTimeout(docTimer);
+        }
         docTimer = window.setTimeout(() => {
           document.documentElement.removeAttribute("data-scrolling");
           document.body?.removeAttribute("data-scrolling");
           docTimer = null;
         }, 750);
       } else if (target instanceof Element) {
-        target.setAttribute("data-scrolling", "true");
         const prev = elemTimers.get(target);
-        if (prev !== undefined) window.clearTimeout(prev);
+        if (prev === undefined) {
+          target.setAttribute("data-scrolling", "true");
+        } else {
+          window.clearTimeout(prev);
+        }
         const next = window.setTimeout(() => {
           target.removeAttribute("data-scrolling");
           elemTimers.delete(target);
@@ -229,8 +237,10 @@ function RootComponent() {
       }
     };
 
+    window.addEventListener("resize", handleResize, { passive: true });
     window.addEventListener("scroll", handleScroll, { capture: true, passive: true });
     return () => {
+      window.removeEventListener("resize", handleResize);
       window.removeEventListener("scroll", handleScroll, { capture: true });
       if (docTimer !== null) window.clearTimeout(docTimer);
     };

@@ -37,7 +37,14 @@ import {
   encryptBlob,
   encryptField,
   encryptText,
+  peekCachedDecryptedText,
 } from "@/lib/crypto";
+import {
+  mergeProgressiveBatch,
+  prioritizeProgressiveItem,
+  runScopedSerialDecryption,
+  sortMostRecentFirst,
+} from "@/lib/progressive-decrypt";
 import { MusicSearch, MusicPlayer, type SelectedTrack } from "@/components/MusicSearch";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { AppSelect } from "@/components/AppSelect";
@@ -68,6 +75,16 @@ function countWords(s: string) {
   return s.trim().split(/\s+/).filter(Boolean).length;
 }
 
+function formatSavedDayAndTime(isoOrDate?: string | null): { day: string; time: string } {
+  if (!isoOrDate) return { day: "", time: "" };
+  const d = new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return { day: "", time: "" };
+  return {
+    day: d.toLocaleDateString(undefined, { weekday: "long" }),
+    time: d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }),
+  };
+}
+
 export const Route = createFileRoute("/app/diary")({
   component: DiaryPage,
 });
@@ -77,6 +94,8 @@ type DiaryEncryptedPayload = {
   c?: string;
   m?: string;
   wc?: number;
+  day?: string;
+  tm?: string;
   mu?: SelectedTrack | null;
   vn?: VoiceNoteAttachment[];
 };
@@ -111,7 +130,11 @@ type Entry = {
   folder_id: string | null;
   music: SelectedTrack | null;
   voice_notes: VoiceNoteAttachment[];
+  word_count: number;
+  saved_day: string;
+  saved_time: string;
   created_at: string;
+  decrypting?: boolean;
 };
 
 type Sort = "newest" | "oldest" | "title";
@@ -232,108 +255,166 @@ function DiaryPage() {
         .order("entry_date", { ascending: false })
         .order("created_at", { ascending: false });
       if (error) throw error;
-      const rows = (data ?? []) as unknown as DiaryRowRaw[];
-
-      return Promise.all(
-        rows.map(async (row) => {
-          let t = row.title ?? "";
-          let c = row.content;
-          let m = row.mood ?? "";
-          let mu: SelectedTrack | null = row.music_preview_url
-            ? {
-                music_track_id: row.music_track_id ?? "",
-                music_track_name: row.music_track_name ?? "",
-                music_artist: row.music_artist ?? "",
-                music_preview_url: row.music_preview_url,
-                music_artwork_url: row.music_artwork_url ?? "",
-              }
-            : null;
-
-          let vn: VoiceNoteAttachment[] = [];
-
-          if (row.iv && key) {
-            try {
-              const plain = await decryptText(key, row.content, row.iv);
-              const obj = JSON.parse(plain) as DiaryEncryptedPayload;
-              t = obj.t ?? "";
-              c = obj.c ?? "";
-              m = obj.m ?? "";
-              if (obj.mu) mu = obj.mu;
-              vn = normalizeVoiceNotes(obj.vn);
-
-              // If any legacy plaintext metadata columns remain on a private entry, scrub them into the ciphertext
-              const hasLeakedMeta =
-                !row.is_public &&
-                (row.title !== null ||
-                  row.mood !== null ||
-                  (row.word_count !== null && row.word_count !== 0) ||
-                  row.music_preview_url !== null ||
-                  obj.wc === undefined);
-              if (hasLeakedMeta) {
-                const upgradedPayload: DiaryEncryptedPayload = {
-                  t,
-                  c,
-                  m,
-                  wc: countWords(c),
-                  mu,
-                  ...(vn.length > 0 ? { vn } : {}),
-                };
-                const reEnc = await encryptText(key, JSON.stringify(upgradedPayload));
-                void supabase
-                  .from("diary_entries")
-                  .update({
-                    title: null,
-                    mood: null,
-                    content: reEnc.ct,
-                    iv: reEnc.iv,
-                    word_count: 0,
-                    ...NULL_MUSIC_COLUMNS,
-                  } as never)
-                  .eq("id", row.id)
-                  .eq("user_id", user.id);
-              }
-            } catch {
-              c = "[Could not decrypt this entry]";
-            }
-          } else if (!row.is_public && !row.iv && key) {
-            // Legacy unencrypted private entry: immediately encrypt all fields and scrub plaintext columns
-            const upgradedPayload: DiaryEncryptedPayload = {
-              t,
-              c,
-              m,
-              wc: countWords(c),
-              mu,
-            };
-            const enc = await encryptText(key, JSON.stringify(upgradedPayload));
-            void supabase
-              .from("diary_entries")
-              .update({
-                title: null,
-                mood: null,
-                content: enc.ct,
-                iv: enc.iv,
-                word_count: 0,
-                ...NULL_MUSIC_COLUMNS,
-              } as never)
-              .eq("id", row.id)
-              .eq("user_id", user.id);
-          }
-
-          return {
-            id: row.id,
-            title: t,
-            content: c,
-            mood: m,
-            entry_date: row.entry_date,
-            image_path: row.image_path,
-            is_public: row.is_public,
-            folder_id: row.folder_id,
-            music: mu,
-            voice_notes: vn,
-            created_at: row.created_at,
-          };
-        }),
+      const rows = sortMostRecentFirst(
+        (data ?? []) as unknown as DiaryRowRaw[],
+        (r) => r.created_at || r.entry_date,
       );
+
+      const decryptDiaryRow = async (row: DiaryRowRaw): Promise<Entry> => {
+        let t = row.title ?? "";
+        let c = row.content;
+        let m = row.mood ?? "";
+        let mu: SelectedTrack | null = row.music_preview_url
+          ? {
+              music_track_id: row.music_track_id ?? "",
+              music_track_name: row.music_track_name ?? "",
+              music_artist: row.music_artist ?? "",
+              music_preview_url: row.music_preview_url,
+              music_artwork_url: row.music_artwork_url ?? "",
+            }
+          : null;
+
+        let vn: VoiceNoteAttachment[] = [];
+        const fallbackSaved = formatSavedDayAndTime(row.created_at || row.entry_date);
+        let savedDay = fallbackSaved.day;
+        let savedTime = fallbackSaved.time;
+        let wc = row.word_count ?? 0;
+
+        if (row.iv && key) {
+          try {
+            const plain = await decryptText(key, row.content, row.iv);
+            const obj = JSON.parse(plain) as DiaryEncryptedPayload;
+            t = obj.t ?? "";
+            c = obj.c ?? "";
+            m = obj.m ?? "";
+            wc = typeof obj.wc === "number" ? obj.wc : countWords(c);
+            if (obj.day) savedDay = obj.day;
+            if (obj.tm) savedTime = obj.tm;
+            if (obj.mu) mu = obj.mu;
+            vn = normalizeVoiceNotes(obj.vn);
+
+            // If any legacy plaintext metadata columns remain on a private entry, scrub them into the ciphertext
+            const hasLeakedMeta =
+              !row.is_public &&
+              (row.title !== null ||
+                row.mood !== null ||
+                (row.word_count !== null && row.word_count !== 0) ||
+                row.music_preview_url !== null ||
+                obj.wc === undefined);
+            if (hasLeakedMeta) {
+              const upgradedPayload: DiaryEncryptedPayload = {
+                t,
+                c,
+                m,
+                wc,
+                day: savedDay,
+                tm: savedTime,
+                mu,
+                ...(vn.length > 0 ? { vn } : {}),
+              };
+              const reEnc = await encryptText(key, JSON.stringify(upgradedPayload));
+              void supabase
+                .from("diary_entries")
+                .update({
+                  title: null,
+                  mood: null,
+                  content: reEnc.ct,
+                  iv: reEnc.iv,
+                  word_count: 0,
+                  ...NULL_MUSIC_COLUMNS,
+                } as never)
+                .eq("id", row.id)
+                .eq("user_id", user.id);
+            }
+          } catch {
+            c = "[Could not decrypt this entry]";
+          }
+        } else if (!row.is_public && !row.iv && key) {
+          wc = countWords(c);
+          // Legacy unencrypted private entry: immediately encrypt all fields and scrub plaintext columns
+          const upgradedPayload: DiaryEncryptedPayload = {
+            t,
+            c,
+            m,
+            wc,
+            day: savedDay,
+            tm: savedTime,
+            mu,
+          };
+          const enc = await encryptText(key, JSON.stringify(upgradedPayload));
+          void supabase
+            .from("diary_entries")
+            .update({
+              title: null,
+              mood: null,
+              content: enc.ct,
+              iv: enc.iv,
+              word_count: 0,
+              ...NULL_MUSIC_COLUMNS,
+            } as never)
+            .eq("id", row.id)
+            .eq("user_id", user.id);
+        } else {
+          wc = row.word_count || countWords(c);
+        }
+
+        return {
+          id: row.id,
+          title: t,
+          content: c,
+          mood: m,
+          entry_date: row.entry_date,
+          image_path: row.image_path,
+          is_public: row.is_public,
+          folder_id: row.folder_id,
+          music: mu,
+          voice_notes: vn,
+          word_count: wc,
+          saved_day: savedDay,
+          saved_time: savedTime,
+          created_at: row.created_at,
+          decrypting: false,
+        };
+      };
+
+      const handle = await runScopedSerialDecryption<DiaryRowRaw, Entry>(`diary:${user.id}`, {
+        items: rows,
+        getId: (r) => r.id,
+        initialCount: 4,
+        initialBudgetMs: 24,
+        flushEvery: 2,
+        flushIntervalMs: 55,
+        isInstant: (r) =>
+          !r.iv || !key || peekCachedDecryptedText(key, r.content, r.iv) !== undefined,
+        makePlaceholder: (r) => {
+          const fallbackSaved = formatSavedDayAndTime(r.created_at || r.entry_date);
+          return {
+            id: r.id,
+            title: "",
+            content: "",
+            mood: "",
+            entry_date: r.entry_date,
+            image_path: r.image_path,
+            is_public: r.is_public,
+            folder_id: r.folder_id,
+            music: null,
+            voice_notes: [],
+            word_count: r.word_count ?? 0,
+            saved_day: fallbackSaved.day,
+            saved_time: fallbackSaved.time,
+            created_at: r.created_at,
+            decrypting: Boolean(r.iv && key),
+          };
+        },
+        decryptItem: decryptDiaryRow,
+        onBatch: (batch) => {
+          qc.setQueryData<Entry[]>(["diary", user.id], (prev) =>
+            mergeProgressiveBatch(prev, batch, (item) => Boolean(item.decrypting)),
+          );
+        },
+      });
+
+      return handle.initialItems;
     },
   });
 
@@ -389,6 +470,9 @@ function DiaryPage() {
         music_preview_url: vars.music?.music_preview_url ?? null,
         music_artwork_url: vars.music?.music_artwork_url ?? null,
       };
+      const wordCount = countWords(vars.content);
+      const { day: savedDay, time: savedTime } = formatSavedDayAndTime(vars.createdAt);
+
       if (vars.isPublic) {
         const { error } = await supabase.from("diary_entries").insert({
           id: vars.id,
@@ -399,7 +483,7 @@ function DiaryPage() {
           is_public: true,
           folder_id: vars.folderId,
           visibility: "public_anon",
-          word_count: countWords(vars.content),
+          word_count: wordCount,
           entry_date: vars.entryDate,
           created_at: vars.createdAt,
           ...musicPatch,
@@ -416,6 +500,9 @@ function DiaryPage() {
           folder_id: vars.folderId,
           music: vars.music,
           voice_notes: [],
+          word_count: wordCount,
+          saved_day: savedDay,
+          saved_time: savedTime,
           created_at: vars.createdAt,
         };
       }
@@ -453,7 +540,9 @@ function DiaryPage() {
         t: vars.title,
         c: vars.content,
         m: vars.mood,
-        wc: countWords(vars.content),
+        wc: wordCount,
+        day: savedDay,
+        tm: savedTime,
         mu: vars.music,
         ...(vars.voiceNotes.length > 0 ? { vn: vars.voiceNotes } : {}),
       };
@@ -486,6 +575,9 @@ function DiaryPage() {
         folder_id: vars.folderId,
         music: vars.music,
         voice_notes: vars.voiceNotes,
+        word_count: wordCount,
+        saved_day: savedDay,
+        saved_time: savedTime,
         created_at: vars.createdAt,
       };
     },
@@ -508,6 +600,9 @@ function DiaryPage() {
         );
       }
 
+      const wordCount = countWords(vars.content);
+      const { day: savedDay, time: savedTime } = formatSavedDayAndTime(vars.createdAt);
+
       const optimisticEntry: Entry = {
         id: vars.id,
         title: vars.title || "",
@@ -519,6 +614,9 @@ function DiaryPage() {
         folder_id: vars.folderId,
         music: vars.music,
         voice_notes: vars.isPublic ? [] : vars.voiceNotes,
+        word_count: wordCount,
+        saved_day: savedDay,
+        saved_time: savedTime,
         created_at: vars.createdAt,
       };
 
@@ -527,11 +625,12 @@ function DiaryPage() {
         ...(old ?? []).filter((e) => e.id !== optimisticEntry.id),
       ]);
       qc.setQueryData<DiaryMetricRow[]>(["diary-metrics", user.id], (old) => [
-        ...(old ?? []),
         {
+          id: optimisticEntry.id,
           entry_date: optimisticEntry.entry_date,
-          word_count: countWords(optimisticEntry.content),
+          word_count: wordCount,
         },
+        ...(old ?? []).filter((m) => m.id !== optimisticEntry.id),
       ]);
 
       clearDraft();
@@ -588,13 +687,21 @@ function DiaryPage() {
         music_preview_url: vars.music?.music_preview_url ?? null,
         music_artwork_url: vars.music?.music_artwork_url ?? null,
       };
+      const wordCount = countWords(vars.content);
+      const existing = qc.getQueryData<Entry[]>(["diary", user.id])?.find((e) => e.id === vars.id);
+      const fallbackSaved = formatSavedDayAndTime(existing?.created_at || getBrowserNow().iso);
+      const savedDay = existing?.saved_day || fallbackSaved.day;
+      const savedTime = existing?.saved_time || fallbackSaved.time;
+
       if (vars.wasPrivate) {
         if (!key) throw new Error("Vault is locked");
         const payload: DiaryEncryptedPayload = {
           t: vars.title,
           c: vars.content,
           m: vars.mood,
-          wc: countWords(vars.content),
+          wc: wordCount,
+          day: savedDay,
+          tm: savedTime,
           mu: vars.music,
           ...(vars.voice_notes.length > 0 ? { vn: vars.voice_notes } : {}),
         };
@@ -624,7 +731,7 @@ function DiaryPage() {
             content: vars.content,
             mood: vars.mood || null,
             folder_id: vars.folder_id,
-            word_count: countWords(vars.content),
+            word_count: wordCount,
             ...musicPatch,
           } as never)
           .eq("id", vars.id)
@@ -644,6 +751,7 @@ function DiaryPage() {
     onMutate: async (vars) => {
       await qc.cancelQueries({ queryKey: ["diary", user.id] });
       const prevEntries = qc.getQueryData<Entry[]>(["diary", user.id]);
+      const wordCount = countWords(vars.content);
       qc.setQueryData<Entry[]>(["diary", user.id], (old) =>
         (old ?? []).map((e) =>
           e.id === vars.id
@@ -655,6 +763,8 @@ function DiaryPage() {
                 folder_id: vars.folder_id,
                 music: vars.music,
                 voice_notes: vars.wasPrivate ? vars.voice_notes : e.voice_notes,
+                word_count: wordCount,
+                decrypting: false,
               }
             : e,
         ),
@@ -1689,38 +1799,52 @@ const DiaryCard = memo(function DiaryCard({
           onClick={() => setOpen((o) => !o)}
           className="text-left font-serif text-xl text-primary hover:underline underline-offset-4"
         >
-          {e.title || "Untitled"}
+          {e.decrypting ? (
+            <span className="inline-block h-5 w-40 animate-pulse rounded bg-secondary/70 align-middle" />
+          ) : (
+            e.title || "Untitled"
+          )}
         </button>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="font-hand text-sepia">
+            {e.saved_day ? `${e.saved_day}, ` : ""}
             {new Date(e.entry_date).toLocaleDateString(undefined, {
               month: "long",
               day: "numeric",
               year: "numeric",
             })}
+            {e.saved_time ? ` · ${e.saved_time}` : ""}
           </span>
+          {!e.decrypting && (
+            <span className="text-xs tabular-nums text-muted-foreground">
+              {(e.word_count ?? countWords(e.content)).toLocaleString()}{" "}
+              {(e.word_count ?? countWords(e.content)) === 1 ? "word" : "words"}
+            </span>
+          )}
           <span
             title={e.is_public ? "Public · anonymous" : "Private"}
             className="text-muted-foreground"
           >
             {e.is_public ? <Globe className="size-4" /> : <Lock className="size-4" />}
           </span>
-          <button
-            onClick={() => {
-              setETitle(e.title);
-              setEContent(e.content);
-              setEMood(e.mood);
-              setEFolder(e.folder_id);
-              setEMusic(e.music);
-              setEVoiceNotes(e.voice_notes);
-              pendingRemovedVoiceNotesRef.current = [];
-              setEditing(true);
-            }}
-            className="text-muted-foreground hover:text-primary"
-            aria-label="Edit"
-          >
-            <Pencil className="size-4" />
-          </button>
+          {!e.decrypting && (
+            <button
+              onClick={() => {
+                setETitle(e.title);
+                setEContent(e.content);
+                setEMood(e.mood);
+                setEFolder(e.folder_id);
+                setEMusic(e.music);
+                setEVoiceNotes(e.voice_notes);
+                pendingRemovedVoiceNotesRef.current = [];
+                setEditing(true);
+              }}
+              className="text-muted-foreground hover:text-primary"
+              aria-label="Edit"
+            >
+              <Pencil className="size-4" />
+            </button>
+          )}
           <button
             onClick={() => setConfirmDel(true)}
             className="text-muted-foreground hover:text-destructive"
@@ -1730,19 +1854,30 @@ const DiaryCard = memo(function DiaryCard({
           </button>
         </div>
       </header>
-      {e.mood && <p className="mt-1 text-sm text-accent">Feeling: {e.mood}</p>}
-      {e.content && (
-        <div className="mt-3 break-words">
-          <RichText>{open ? e.content : pv.text}</RichText>
+      {e.decrypting ? (
+        <div
+          className="mt-3 space-y-2 cursor-pointer"
+          onClick={() => prioritizeProgressiveItem(`diary:${userId}`, e.id)}
+        >
+          <div className="h-3.5 w-5/6 animate-pulse rounded bg-secondary/55" />
+          <div className="h-3.5 w-2/3 animate-pulse rounded bg-secondary/45" />
         </div>
-      )}
-      {!e.is_public && e.voice_notes.length > 0 && (
-        <VoiceNoteList
-          voiceNotes={e.voice_notes}
-          cryptoKey={cryptoKey}
-          onTranscribe={handleCardTranscribeVoiceNote}
-          className="mt-3 space-y-2"
-        />
+      ) : (
+        <>
+          {e.mood && <p className="mt-1 text-sm text-accent">Feeling: {e.mood}</p>}
+          {e.content && (
+            <div className="mt-3 break-words">
+              <RichText>{open ? e.content : pv.text}</RichText>
+            </div>
+          )}
+          {!e.is_public && e.voice_notes.length > 0 && (
+            <VoiceNoteList
+              voiceNotes={e.voice_notes}
+              cryptoKey={cryptoKey}
+              className="mt-3 space-y-2"
+            />
+          )}
+        </>
       )}
       {open && e.image_path && (
         <DiaryImage path={e.image_path} encrypted={!e.is_public} cryptoKey={cryptoKey} />

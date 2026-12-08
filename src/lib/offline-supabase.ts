@@ -544,6 +544,9 @@ async function enqueueSyncItem(item: Omit<SyncQueueItem, "queueId" | "createdAt"
     });
     const all = await idbGetAll<SyncQueueItem>("sync_queue");
     notifySyncState({ pendingCount: all.length });
+    if (all.length > 0) {
+      startSyncWatchdog();
+    }
     if (typeof navigator !== "undefined" && navigator.onLine) {
       triggerAutoSync(300);
     }
@@ -2004,24 +2007,28 @@ export const offlineAwareSupabaseFetch: typeof fetch = async (input, init) => {
         return task;
       };
 
-      // SELECT / HEAD — Always hydrate from remote server on first read per session while online
-      // so every device sees 100% identical data immediately, then use instant local cache + background sync.
+      // SELECT / HEAD — Serve local IndexedDB cache immediately when rows exist for instant
+      // offline/mobile startup, while revalidating against the remote server in the background
+      // when online (dispatching OFFLINE_DATA_UPDATED_EVENT only if remote data differs).
       if (method === "GET" || method === "HEAD") {
         const allLocal = await idbGetAll<Record<string, unknown>>(table);
         const filtered = filterAndSortRows(allLocal, url.searchParams);
         const hasFilteredLocalRows = filtered.length > 0;
         const isSessionHydrated = sessionHydratedTables.has(syncScopeKey);
 
-        if (hasFilteredLocalRows && isSessionHydrated) {
+        if (hasFilteredLocalRows) {
           if (navigator.onLine) {
             if (currentSyncState.pendingCount > 0) {
               void flushOfflineSyncQueue();
             }
             const nowMs = Date.now();
             const lastReval = recentRevalidations.get(syncScopeKey) ?? 0;
-            const revalIntervalMs =
-              table === "chat_sessions" || table === "chat_messages" ? 800 : 1500;
-            if (nowMs - lastReval > revalIntervalMs) {
+            const revalIntervalMs = !isSessionHydrated
+              ? 0
+              : table === "chat_sessions" || table === "chat_messages"
+                ? 1500
+                : 8000;
+            if (nowMs - lastReval >= revalIntervalMs) {
               recentRevalidations.set(syncScopeKey, nowMs);
               void syncTableFromServer(req.clone(), 8000, true);
             }
@@ -2407,28 +2414,42 @@ export async function syncAllToBackblazeB2(): Promise<B2MigrateResult> {
   return (await res.json()) as B2MigrateResult;
 }
 
+function stopSyncWatchdog(): void {
+  if (typeof window === "undefined" || watchdogInterval === null) return;
+  window.clearInterval(watchdogInterval);
+  watchdogInterval = null;
+}
+
 function startSyncWatchdog(): void {
   if (typeof window === "undefined" || watchdogInterval !== null) return;
   watchdogInterval = window.setInterval(async () => {
+    if (currentSyncState.pendingCount <= 0) {
+      stopSyncWatchdog();
+      return;
+    }
     if (!navigator.onLine || syncInProgress) return;
     try {
       const items = await idbGetAll<SyncQueueItem>("sync_queue");
       if (items.length > 0) {
         void flushOfflineSyncQueue();
+      } else {
+        notifySyncState({ pendingCount: 0 });
+        stopSyncWatchdog();
       }
     } catch {
       // ignore
     }
-  }, 4000);
+  }, 6000);
 }
 
-// Register window online/offline listeners, visibility, focus, and background watchdog
+// Register window online/offline listeners and lazy background sync
 if (typeof window !== "undefined") {
   window.addEventListener("online", () => {
     notifySyncState({ isOnline: true });
-    triggerAutoSync(0);
-    setTimeout(() => triggerAutoSync(1000), 1000);
-    setTimeout(() => triggerAutoSync(3000), 3000);
+    if (currentSyncState.pendingCount > 0) {
+      startSyncWatchdog();
+      triggerAutoSync(0);
+    }
   });
 
   window.addEventListener("offline", () => {
@@ -2436,24 +2457,23 @@ if (typeof window !== "undefined") {
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && navigator.onLine) {
-      triggerAutoSync(50);
+    if (
+      document.visibilityState === "visible" &&
+      navigator.onLine &&
+      currentSyncState.pendingCount > 0
+    ) {
+      triggerAutoSync(100);
     }
   });
 
-  window.addEventListener("focus", () => {
-    if (navigator.onLine) {
-      triggerAutoSync(50);
-    }
-  });
-
-  startSyncWatchdog();
-
-  // Initialize pending count on startup and sync immediately if online
+  // Initialize pending count on startup and only start watchdog when queued writes exist
   void idbGetAll<SyncQueueItem>("sync_queue").then((items) => {
     notifySyncState({ isOnline: navigator.onLine, pendingCount: items.length });
-    if (navigator.onLine && items.length > 0) {
-      triggerAutoSync(300);
+    if (items.length > 0) {
+      startSyncWatchdog();
+      if (navigator.onLine) {
+        triggerAutoSync(300);
+      }
     }
   });
 }

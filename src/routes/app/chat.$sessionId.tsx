@@ -5,7 +5,12 @@ import { toast } from "sonner";
 import { Markdown } from "@/components/Markdown";
 import { supabase } from "@/integrations/supabase/client";
 import { useVault } from "@/lib/vault";
-import { decryptText, encryptText } from "@/lib/crypto";
+import { decryptText, encryptText, peekCachedDecryptedText } from "@/lib/crypto";
+import {
+  cancelProgressiveScope,
+  mergeProgressiveBatch,
+  runScopedSerialDecryption,
+} from "@/lib/progressive-decrypt";
 import { decryptStreamChunk, postEncryptedCompanionRequest } from "@/lib/companion-transport";
 import { CHAT_MESSAGES_UPDATED, CHAT_SESSIONS_UPDATED } from "./chat";
 import { useBrowserDraft } from "@/lib/browser-drafts";
@@ -21,7 +26,13 @@ export const Route = createFileRoute("/app/chat/$sessionId")({
   component: SessionChat,
 });
 
-type Msg = { role: "user" | "assistant"; content: string; createdAt?: string };
+type Msg = {
+  id?: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt?: string;
+  decrypting?: boolean;
+};
 
 const PROMPTS = [
   "I just need a soft, comforting place to rest my thoughts today.",
@@ -490,36 +501,77 @@ function SessionChat() {
       .eq("user_id", user.id)
       .order("created_at", { ascending: true });
     if (error) return null;
-    const decoded = await Promise.all(
-      (data ?? []).map(async (r) => {
-        let content = r.content;
-        if (r.iv) {
-          if (!key) return null;
-          try {
-            content = await decryptText(key, r.content, r.iv);
-          } catch {
+
+    type RawChatMsg = {
+      id: string;
+      role: string;
+      content: string;
+      iv: string | null;
+      created_at: string;
+    };
+    const rawAsc = (data ?? []) as RawChatMsg[];
+    // Prioritize newest messages first (bottom of the chat) so latest conversation appears immediately
+    const newestFirstIds = [...rawAsc].reverse().map((r) => r.id);
+
+    const handle = await runScopedSerialDecryption<RawChatMsg, Msg & { id: string }>(
+      `chat-messages:${sessionId}`,
+      {
+        items: rawAsc,
+        getId: (r) => r.id,
+        priorityIds: newestFirstIds,
+        initialCount: 8,
+        initialBudgetMs: 24,
+        flushEvery: 3,
+        flushIntervalMs: 55,
+        isInstant: (r) =>
+          !r.iv || !key || peekCachedDecryptedText(key, r.content, r.iv) !== undefined,
+        makePlaceholder: (r) => ({
+          id: r.id,
+          role: r.role as "user" | "assistant",
+          content: "",
+          createdAt: r.created_at,
+          decrypting: Boolean(r.iv && key),
+        }),
+        decryptItem: async (r) => {
+          let content = r.content;
+          if (r.iv) {
+            if (!key) return null;
+            try {
+              content = await decryptText(key, r.content, r.iv);
+            } catch {
+              return null;
+            }
+          } else if (key) {
+            const enc = await encryptText(key, r.content);
+            void supabase
+              .from("chat_messages")
+              .update({ content: enc.ct, iv: enc.iv })
+              .eq("id", r.id)
+              .eq("user_id", user.id);
+          }
+          if (r.role === "assistant" && isCorruptedWarmupMessage(content)) {
+            void supabase.from("chat_messages").delete().eq("id", r.id).eq("user_id", user.id);
             return null;
           }
-        } else if (key) {
-          const enc = await encryptText(key, r.content);
-          void supabase
-            .from("chat_messages")
-            .update({ content: enc.ct, iv: enc.iv })
-            .eq("id", r.id)
-            .eq("user_id", user.id);
-        }
-        if (r.role === "assistant" && isCorruptedWarmupMessage(content)) {
-          void supabase.from("chat_messages").delete().eq("id", r.id).eq("user_id", user.id);
-          return null;
-        }
-        return {
-          role: r.role as "user" | "assistant",
-          content,
-          createdAt: r.created_at,
-        };
-      }),
+          return {
+            id: r.id,
+            role: r.role as "user" | "assistant",
+            content,
+            createdAt: r.created_at,
+            decrypting: false,
+          };
+        },
+        onBatch: (batch) => {
+          setMessages((prev) =>
+            mergeProgressiveBatch(prev as (Msg & { id: string })[], batch, (item) =>
+              Boolean(item.decrypting),
+            ),
+          );
+        },
+      },
     );
-    return decoded.filter((m): m is Msg => m !== null);
+
+    return handle.initialItems;
   }, [sessionId, user.id, key]);
 
   // Load prior messages for this session
@@ -542,8 +594,9 @@ function SessionChat() {
     })();
     return () => {
       cancelled = true;
+      cancelProgressiveScope(`chat-messages:${sessionId}`);
     };
-  }, [fetchSessionMessages, focusCompanionInputIfHardwareKeyboard]);
+  }, [fetchSessionMessages, focusCompanionInputIfHardwareKeyboard, sessionId]);
 
   // Re-sync messages when background revalidation or cross-device sync updates chat_messages
   useEffect(() => {
@@ -891,7 +944,11 @@ function SessionChat() {
               <div className={m.role === "user" ? "flex justify-end" : ""}>
                 {m.role === "user" ? (
                   <div className="max-w-[80%] rounded-2xl bg-primary px-4 py-2.5 text-primary-foreground">
-                    <Markdown>{m.content}</Markdown>
+                    {m.decrypting ? (
+                      <div className="h-4 w-36 animate-pulse rounded bg-primary-foreground/25" />
+                    ) : (
+                      <Markdown>{m.content}</Markdown>
+                    )}
                   </div>
                 ) : (
                   <div
@@ -899,7 +956,14 @@ function SessionChat() {
                     className="paper-card max-w-[90%] p-4"
                   >
                     <p className="mb-2 font-hand text-lg leading-none text-sepia">companion</p>
-                    <Markdown>{m.content}</Markdown>
+                    {m.decrypting ? (
+                      <div className="space-y-2 py-1">
+                        <div className="h-3.5 w-60 animate-pulse rounded bg-secondary/65" />
+                        <div className="h-3.5 w-44 animate-pulse rounded bg-secondary/50" />
+                      </div>
+                    ) : (
+                      <Markdown>{m.content}</Markdown>
+                    )}
                   </div>
                 )}
               </div>

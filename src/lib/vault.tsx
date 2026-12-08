@@ -266,6 +266,10 @@ export function VaultProvider({ userId, children }: { userId: string; children: 
         setRecoveryEnvelope(cached.recovery_envelope ?? null);
         setEncryptedRecoveryKey(cached.encrypted_recovery_key ?? null);
         setStatus((prev) => (prev === "unlocked" ? "unlocked" : "locked"));
+        // Offline fast-path: skip redundant remote vault_keys lookups when local meta is already present
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          return;
+        }
       }
 
       try {
